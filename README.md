@@ -107,8 +107,9 @@ a conditional receipt (counts and footprints appear only when active):
     Finished `dev` profile [unoptimized + full debuginfo] target(s) in 3.42s (28 restored from cache, 12 cut off)
 ```
 
-Ephemeral builds always report their footprint
-(`(target 1.6MiB, ephemeral)`); verbose builds with `--thin` explicitly
+Ephemeral builds always report in the Finished receipt
+(`(ephemeral)`, or `(target 1.6MiB, ephemeral)` under `-v` when the size
+is walked); verbose builds with `--thin` explicitly
 enabled (or under the branded UI) report `(target …, thin-pruned)`.
 `--message-format=json`, `--quiet`, non-TTY pipes, and `NO_COLOR` are
 unaffected: all branding stays on stderr, stdout JSON is unchanged, and

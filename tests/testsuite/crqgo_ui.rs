@@ -294,8 +294,8 @@ fn ephemeral_receipt_always_and_notice_verbose_only() {
         "ephemeral notice is verbose-only:\n{stderr}"
     );
     assert!(
-        stderr.contains(", ephemeral)"),
-        "ephemeral footprint is reported without -v too:\n{stderr}"
+        stderr.contains(" (ephemeral)"),
+        "ephemeral receipt is reported without -v too (size walk is verbose-only):\n{stderr}"
     );
 }
 

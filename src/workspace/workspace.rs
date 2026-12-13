@@ -52,7 +52,28 @@ struct EphemeralBuildDirGuard {
 
 impl Drop for EphemeralBuildDirGuard {
     fn drop(&mut self) {
-        if let Err(e) = paths::remove_dir_all(&self.path) {
+        // Fast path: std's platform-optimized recursive delete is a single
+        // walk. The symlink check keeps the "never delete outside our own
+        // dir" contract if the root was replaced by a symlink.
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(md) if md.file_type().is_symlink() => {
+                let _ = std::fs::remove_file(&self.path);
+                return;
+            }
+            Ok(_) => {
+                if std::fs::remove_dir_all(&self.path).is_ok() && !self.path.exists() {
+                    return;
+                }
+                // std claimed success but the dir is still there (or it
+                // errored): fall through to the tolerant walk below.
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {}
+        }
+        // Fallback: tolerant walk (read-only files / long paths on
+        // Windows). The guard owns this directory exclusively, so
+        // top-level entries can be removed in parallel safely.
+        if let Err(e) = remove_ephemeral_fallback(&self.path) {
             let is_not_found = e
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
@@ -64,6 +85,58 @@ impl Drop for EphemeralBuildDirGuard {
             }
         }
     }
+}
+
+/// Deletes each top-level entry of path in parallel via the tolerant
+/// cargo-util walk, then removes path itself. Tolerates an
+/// already-gone directory.
+fn remove_ephemeral_fallback(path: &Path) -> anyhow::Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
+    let entries: Vec<PathBuf> = match std::fs::read_dir(path) {
+        Ok(rd) => {
+            let mut v = Vec::new();
+            for entry in rd {
+                match entry {
+                    Ok(e) => v.push(e.path()),
+                    // Surface iteration errors instead of silently treating
+                    // the entry as absent; remaining entries still attempted.
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.into());
+                        }
+                    }
+                }
+            }
+            v
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|entry| scope.spawn(move || paths::remove_dir_all(entry)))
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("ephemeral cleanup thread panicked"));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    paths::remove_dir(path)
 }
 
 /// Creates a unique per-invocation ephemeral build directory under

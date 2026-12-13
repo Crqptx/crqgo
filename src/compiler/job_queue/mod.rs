@@ -1097,17 +1097,28 @@ impl<'gctx> DrainState<'gctx> {
                     == cargo_util_terminal::Verbosity::Verbose
                 && (explicit_thin || crate::util::is_crqgo());
             if ephemeral || thin_verbose {
-                let size = dir_size_bytes(&build_runner.bcx.ws.build_dir().into_path_unlocked());
-                if ephemeral {
-                    notes.push(format!(
-                        "target {:.1}, ephemeral",
-                        crate::util::HumanBytes(size)
-                    ));
+                let verbose = build_runner.bcx.gctx.shell().verbosity()
+                    == cargo_util_terminal::Verbosity::Verbose;
+                if ephemeral && !verbose {
+                    // Non-verbose receipt: skip the whole-tree size walk
+                    // (pure exit latency on the ephemeral path). The size
+                    // is still reported under -v, where it is paid for by
+                    // an already-verbose invocation.
+                    notes.push("ephemeral".to_string());
                 } else {
-                    notes.push(format!(
-                        "target {:.1}, thin-pruned",
-                        crate::util::HumanBytes(size)
-                    ));
+                    let size =
+                        dir_size_bytes(&build_runner.bcx.ws.build_dir().into_path_unlocked());
+                    if ephemeral {
+                        notes.push(format!(
+                            "target {:.1}, ephemeral",
+                            crate::util::HumanBytes(size)
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "target {:.1}, thin-pruned",
+                            crate::util::HumanBytes(size)
+                        ));
+                    }
                 }
             }
             let cache_note = if notes.is_empty() {

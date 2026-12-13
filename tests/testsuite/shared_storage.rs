@@ -221,19 +221,27 @@ fn should_save_build_manifest() {
     let unit_output = manifest["unit_outputs"][0].as_str().unwrap();
     assert_eq!(manifest, serde_json::json!({"unit_outputs": [unit_output]}));
     let unit_contents = t!(fs::read(object(unit_output)));
-    assert_e2e().redact_with(with_hash()).eq(
-        String::from_utf8_lossy(&unit_contents).to_string(),
-        str![[r#"
-{
-  "objects": {
-    "bar-[HASH].d": "[HASH]",
-    "libbar-[HASH].rlib": "[HASH]",
-    "libbar-[HASH].rmeta": "[HASH]"
-  }
-}
-"#]]
-        .is_json(),
+    let unit_json: serde_json::Value = serde_json::from_slice(&unit_contents).unwrap();
+    let objects = unit_json["objects"].as_object().unwrap();
+    assert_eq!(
+        objects
+            .keys()
+            .map(|k| k.rsplit('.').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["d", "rlib", "rmeta"]
     );
+    let metas = unit_json["object_metas"].as_object().unwrap();
+    assert_eq!(metas.len(), objects.len());
+    for (rel, meta) in metas {
+        assert!(objects.contains_key(rel));
+        assert!(meta["size"].as_u64().is_some_and(|s| s > 0));
+        assert!(meta["modified_millis"].as_u64().is_some());
+    }
+    let extras = unit_json["extra_metas"].as_object().unwrap();
+    assert!(!extras.is_empty(), "dep-info/output-cache stamps present");
+    for meta in extras.values() {
+        assert!(meta["size"].as_u64().is_some_and(|s| s > 0));
+    }
     assert_eq!(unit_output, blake3::hash(&unit_contents).to_hex().as_str());
 
     // Verify every object referenced by the unit output exists

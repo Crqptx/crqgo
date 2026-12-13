@@ -174,6 +174,158 @@ fn falls_back_when_cas_object_evicted() {
 }
 
 #[cargo_test]
+fn restores_reflinked_object_missing_source_falls_back() {
+    Package::new("bar3", "0.1.0")
+        .file("src/lib.rs", "pub fn foo3() {}")
+        .publish();
+
+    let a = workspace_project("ws-a3", true);
+    a.change_file(
+        "Cargo.toml",
+        r#"
+                [package]
+                name = "foo3"
+                version = "0.1.0"
+                edition = "2015"
+
+                [dependencies]
+                bar3 = "0.1.0"
+
+                [profile.dev]
+                trim-paths = "object"
+            "#,
+    );
+    a.change_file("src/main.rs", "fn main() { bar3::foo3(); }");
+    // Force hardlinks (the reflink-equivalent trust path on filesystems
+    // without reflink support) so the linked-from-storage fast path is
+    // exercised deterministically.
+    a.cargo("build")
+        .env("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK", "1")
+        .run();
+
+    // Evict the stored object: restore must NOT silently succeed via the
+    // trust fast path when the canonical source object is missing.
+    let rlib_path = a
+        .glob("target/debug/build/bar3/*/out/libbar3-*.rlib")
+        .map(Result::unwrap)
+        .next()
+        .expect("bar3 rlib exists");
+    let rlib = fs::read(&rlib_path).unwrap();
+    let hash = blake3::hash(&rlib).to_hex().to_string();
+    let object = paths::cargo_home()
+        .join("storage/v1/objects")
+        .join(&hash[..2])
+        .join(&hash[2..]);
+    assert!(
+        object.exists(),
+        "expected CAS object at {}",
+        object.display()
+    );
+    fs::remove_file(&object).unwrap();
+
+    a.root().join("target").rm_rf();
+    let mut cmd = a.cargo("build");
+    let out = cmd
+        .env("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK", "1")
+        .run();
+    assert_eq!(out.code, Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Compiling bar3"),
+        "expected fallback compilation when source object is missing:\n{stderr}"
+    );
+}
+
+// Same-size corruption with a bumped mtime must trip the stamp. The
+// fixture rlib is padded past SMALL_OBJECT_HASH_THRESHOLD (64 KiB,
+// shared_storage.rs) and asserted in-test, so neither the size half of
+// the stamp nor the small-object re-hash threshold can explain the
+// fallback: only the mtime mismatch can (mtime mismatch -> full verify
+// -> fallback recompile). The same-size/same-tick residual (stamp
+// matches, wrong bytes trusted) is a documented non-goal in
+// shared_storage.rs, not asserted here.
+#[cargo_test]
+fn same_size_corruption_with_bumped_mtime_falls_back() {
+    Package::new("bar4", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"
+pub fn foo4() {}
+
+pub static DATA: [u8; 128 * 1024] = [0xAB; 128 * 1024];
+"#,
+        )
+        .publish();
+
+    let a = workspace_project("ws-a4", true);
+    a.change_file(
+        "Cargo.toml",
+        r#"
+                [package]
+                name = "foo4"
+                version = "0.1.0"
+                edition = "2015"
+
+                [dependencies]
+                bar4 = "0.1.0"
+
+                [profile.dev]
+                trim-paths = "object"
+            "#,
+    );
+    a.change_file("src/main.rs", "fn main() { bar4::foo4(); }");
+    a.cargo("build")
+        .env("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK", "1")
+        .run();
+
+    let rlib_path = a
+        .glob("target/debug/build/bar4/*/out/libbar4-*.rlib")
+        .map(Result::unwrap)
+        .next()
+        .expect("bar4 rlib exists");
+    let rlib = fs::read(&rlib_path).unwrap();
+    let hash = blake3::hash(&rlib).to_hex().to_string();
+    let object = paths::cargo_home()
+        .join("storage/v1/objects")
+        .join(&hash[..2])
+        .join(&hash[2..]);
+    assert!(
+        object.exists(),
+        "expected CAS object at {}",
+        object.display()
+    );
+    let object_len = fs::metadata(&object).unwrap().len();
+    assert!(
+        object_len > 64 * 1024,
+        "fixture object must exceed SMALL_OBJECT_HASH_THRESHOLD (64 * 1024,          shared_storage.rs) for this test to isolate the mtime stamp, got {object_len} bytes"
+    );
+    assert_eq!(object_len, rlib.len() as u64);
+
+    // Same-length garbage: size stamp still matches, mtime must trip it.
+    let garbage = vec![0xABu8; rlib.len()];
+    assert_ne!(garbage, rlib);
+    fs::write(&object, &garbage).unwrap();
+    assert_eq!(fs::metadata(&object).unwrap().len(), rlib.len() as u64);
+    object.move_in_time(|sec, _nsec| (sec + 7200, 0));
+
+    a.root().join("target").rm_rf();
+    let mut cmd = a.cargo("build");
+    let out = cmd
+        .env("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK", "1")
+        .run();
+    assert_eq!(out.code, Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Compiling bar4") || stderr.contains("Restoring bar4"),
+        "expected fallback compilation when same-size corruption trips the stamp:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("restored from cache"),
+        "corrupt object must not restore from cache:\n{stderr}"
+    );
+}
+
+#[cargo_test]
 fn warning_replays_on_cas_restore() {
     Package::new("bar", "0.1.0")
         .file("src/lib.rs", "pub fn foo() { let unused = 5; }")
