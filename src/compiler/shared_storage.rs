@@ -31,6 +31,11 @@ pub struct SharedStorage {
 impl SharedStorage {
     pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {
         create_dir_all(&root)?;
+
+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {
+            bail!("object storage and build-dir are on different file systems")
+        }
+
         let layout = SharedStorageLayout::new(&root);
         // Create the storage subdirectories once up front. Per-object
         // shard dirs are ensured lazily (once per build) and recreated
@@ -39,10 +44,6 @@ impl SharedStorage {
         create_dir_all(&layout.build_index)?;
         create_dir_all(&layout.index)?;
         create_dir_all(&layout.staging)?;
-
-        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {
-            bail!("object storage and build-dir are on different file systems")
-        }
 
         #[expect(
             clippy::disallowed_methods,
