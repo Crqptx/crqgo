@@ -25,6 +25,9 @@ pub struct Job {
     /// the fresh (replay) path, otherwise it compiles. See
     /// `fingerprint::prepare_target`.
     early_cutoff: Option<Vec<(Arc<Fingerprint>, u64)>>,
+    /// Whether this job's main work restores outputs from the shared CAS
+    /// instead of running rustc (used for the `Restoring` status verb).
+    restored_from_cas: bool,
     fresh: Freshness,
 }
 
@@ -71,6 +74,7 @@ impl Job {
             work: Work::noop(),
             post_finish: None,
             early_cutoff: None,
+            restored_from_cas: false,
             fresh: Freshness::Fresh,
         }
     }
@@ -81,6 +85,7 @@ impl Job {
             work,
             post_finish: None,
             early_cutoff: None,
+            restored_from_cas: false,
             fresh: Freshness::Dirty(dirty_reason),
         }
     }
@@ -112,6 +117,16 @@ impl Job {
     /// The early-cutoff gate state, if any.
     pub fn early_cutoff_deps(&self) -> Option<&Vec<(Arc<Fingerprint>, u64)>> {
         self.early_cutoff.as_ref()
+    }
+
+    /// Marks this job as restoring its outputs from the shared CAS.
+    pub fn set_restored_from_cas(&mut self) {
+        self.restored_from_cas = true;
+    }
+
+    /// Whether this job restores its outputs from the shared CAS.
+    pub fn restored_from_cas(&self) -> bool {
+        self.restored_from_cas
     }
 
     /// Returns whether this job was fresh/dirty, where "fresh" means we're

@@ -183,6 +183,9 @@ fn list_commands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {
     let mut commands = third_party_subcommands(gctx);
 
     for cmd in commands::builtin() {
+        if cmd.get_name() == "cache" && !crate::util::is_crqgo() {
+            continue;
+        }
         commands.insert(
             cmd.get_name().to_string(),
             CommandInfo::BuiltIn {

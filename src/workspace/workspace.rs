@@ -579,6 +579,19 @@ impl<'gctx> Workspace<'gctx> {
             .unwrap_or_else(|| self.default_target_dir())
     }
 
+    /// Whether this workspace uses an ephemeral build directory (see
+    /// `set_ephemeral_build_dir`).
+    pub fn is_ephemeral_build_dir(&self) -> bool {
+        self.ephemeral_guard.is_some()
+    }
+
+    /// The ephemeral build directory path, if this workspace uses one.
+    pub fn ephemeral_build_dir(&self) -> Option<&Path> {
+        self.ephemeral_guard
+            .as_ref()
+            .map(|guard| guard.path.as_path())
+    }
+
     pub fn build_dir(&self) -> Filesystem {
         self.build_dir
             .clone()

@@ -1,5 +1,6 @@
 use crate::sources::CRATES_IO_DOMAIN;
 
+pub use self::cargo_cache::{CacheStatus, cache_status};
 pub use self::cargo_clean::{CleanContext, CleanOptions, clean};
 pub use self::cargo_compile::unit_generator::UnitGenerator;
 pub use self::cargo_compile::{CompileFilter, FilterRule, LibRule, Packages};
@@ -53,6 +54,7 @@ pub use self::resolve::{
 };
 
 pub mod cargo_add;
+mod cargo_cache;
 mod cargo_clean;
 pub(crate) mod cargo_compile;
 pub mod cargo_config;

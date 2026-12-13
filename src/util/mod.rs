@@ -85,6 +85,23 @@ pub fn is_rustup() -> bool {
     std::env::var_os("RUSTUP_HOME").is_some()
 }
 
+/// Whether this process should render the branded `crqgo` UI.
+///
+/// True when the `CRQGO_UI` environment variable is set to a non-empty,
+/// non-`"0"` value, or when the executable's file stem is `crqgo`.
+/// When invoked as `cargo` (rustup proxies, the test suite), rendering
+/// is byte-identical to upstream.
+pub fn is_crqgo() -> bool {
+    #[expect(clippy::disallowed_methods, reason = "testing/branding override")]
+    if let Some(v) = std::env::var_os("CRQGO_UI") {
+        return !v.is_empty() && v != "0";
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .is_some_and(|stem| stem == "crqgo")
+}
+
 pub fn elapsed(duration: Duration) -> String {
     let secs = duration.as_secs();
 

@@ -226,6 +226,9 @@ struct DrainState<'gctx> {
 
     /// Number of units restored from the shared CAS during this build.
     cache_restored: usize,
+
+    /// Number of units that skipped rustc via `.rmeta` early cutoff.
+    cache_cutoff: usize,
 }
 
 /// Count of warnings, used to print a summary after the job succeeds
@@ -411,12 +414,25 @@ enum Message {
     ObjectStorageOutput(String),
     /// A unit was restored from the shared CAS instead of running rustc.
     UnitCacheHit(JobId, String),
+    /// A unit skipped rustc via `.rmeta` early cutoff and replayed instead.
+    UnitCutoff(JobId),
     /// A job is about to run post-finish work after its `Finish(All)`
     /// message. Sent before `Finish(All)` so the coordinator never observes
     /// an empty active set while post-finish work is still outstanding.
     PostFinishPending(JobId),
     /// A job's post-finish work has completed.
     PostFinishDone(JobId),
+}
+
+/// Total size in bytes of all files under `path` (0 if missing/unreadable).
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    for entry in walkdir::WalkDir::new(path).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    total
 }
 
 /// Rough relative cost of building a unit, used as the base weight for
@@ -596,6 +612,7 @@ impl<'gctx> JobQueue<'gctx> {
             object_storage_outputs: build_runner.object_storage_outputs.clone(),
             pending_post_finish: HashSet::default(),
             cache_restored: 0,
+            cache_cutoff: 0,
         };
 
         // Create a helper thread for acquiring jobserver tokens
@@ -668,11 +685,13 @@ impl<'gctx> DrainState<'gctx> {
             // NOTE: An error here will drop the job without starting it.
             // That should be OK, since we want to exit as soon as
             // possible during an error.
+            let restored = job.restored_from_cas();
             self.note_working_on(
                 build_runner.bcx.gctx,
                 build_runner.bcx.ws.root(),
                 &unit,
                 job.freshness(),
+                restored,
             )?;
             self.run(&unit, job, build_runner, scope);
         }
@@ -849,6 +868,17 @@ impl<'gctx> DrainState<'gctx> {
                     logger.log(LogMessage::UnitCacheHit { index, key });
                 }
             }
+            Message::UnitCutoff(id) => {
+                self.cache_cutoff += 1;
+                let unit = self.active[&id].clone();
+                build_runner.bcx.gctx.shell().verbose(|shell| {
+                    shell.status_with_color(
+                        "Cutoff",
+                        &unit.pkg,
+                        &cargo_util_terminal::style::DEP_NORMAL,
+                    )
+                })?;
+            }
             Message::PostFinishPending(id) => {
                 self.pending_post_finish.insert(id);
             }
@@ -1009,10 +1039,46 @@ impl<'gctx> DrainState<'gctx> {
             let profile_link = build_runner.bcx.gctx.shell().err_hyperlink(
                 "https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles",
             );
-            let cache_note = if self.cache_restored > 0 {
-                format!(" ({} restored from cache)", self.cache_restored)
-            } else {
+            let mut notes: Vec<String> = Vec::new();
+            if self.cache_restored > 0 {
+                notes.push(format!("{} restored from cache", self.cache_restored));
+            }
+            if self.cache_cutoff > 0 {
+                notes.push(format!("{} cut off", self.cache_cutoff));
+            }
+            let ephemeral = build_runner.bcx.ws.is_ephemeral_build_dir();
+            // Thin footprint receipt: verbose builds only, and only when
+            // thin pruning was explicitly requested (`--thin`/`build.thin`)
+            // or the branded `crqgo` UI is active. This keeps legacy
+            // `cargo` rendering byte-identical for default-thin builds.
+            let explicit_thin = build_runner
+                .bcx
+                .gctx
+                .build_config()
+                .map(|cfg| cfg.thin == Some(true))
+                .unwrap_or(false);
+            let thin_verbose = build_runner.bcx.build_config.thin
+                && build_runner.bcx.gctx.shell().verbosity()
+                    == cargo_util_terminal::Verbosity::Verbose
+                && (explicit_thin || crate::util::is_crqgo());
+            if ephemeral || thin_verbose {
+                let size = dir_size_bytes(&build_runner.bcx.ws.build_dir().into_path_unlocked());
+                if ephemeral {
+                    notes.push(format!(
+                        "target {:.1}, ephemeral",
+                        crate::util::HumanBytes(size)
+                    ));
+                } else {
+                    notes.push(format!(
+                        "target {:.1}, thin-pruned",
+                        crate::util::HumanBytes(size)
+                    ));
+                }
+            }
+            let cache_note = if notes.is_empty() {
                 String::new()
+            } else {
+                format!(" ({})", notes.join(", "))
             };
             let message = format!(
                 "{profile_link}`{profile_name}` profile [{opt_type}]{profile_link:#} target(s) in {time_elapsed}{cache_note}",
@@ -1064,11 +1130,13 @@ impl<'gctx> DrainState<'gctx> {
             .values()
             .map(|u| self.name_for_progress(u))
             .collect::<Vec<_>>();
-        let _ = self.progress.tick_now(
-            self.finished,
-            self.total_units,
-            &format!(": {}", active_names.join(", ")),
-        );
+        let mut status_text = format!(": {}", active_names.join(", "));
+        if self.cache_restored > 0 {
+            status_text.push_str(&format!(" · {} restored", self.cache_restored));
+        }
+        let _ = self
+            .progress
+            .tick_now(self.finished, self.total_units, &status_text);
     }
 
     fn name_for_progress(&self, unit: &Unit) -> String {
@@ -1349,6 +1417,7 @@ impl<'gctx> DrainState<'gctx> {
         ws_root: &Path,
         unit: &Unit,
         fresh: &Freshness,
+        restored: bool,
     ) -> CargoResult<()> {
         if (self.compiled.contains(&unit.pkg.package_id())
             && !unit.mode.is_doc()
@@ -1379,7 +1448,13 @@ impl<'gctx> DrainState<'gctx> {
                     gctx.shell().status("Scraping", &unit.pkg)?;
                 } else {
                     self.compiled.insert(unit.pkg.package_id());
-                    if unit.mode.is_check() {
+                    if restored {
+                        gctx.shell().status_with_color(
+                            "Restoring",
+                            &unit.pkg,
+                            &cargo_util_terminal::style::VALID,
+                        )?;
+                    } else if unit.mode.is_check() {
                         gctx.shell().status("Checking", &unit.pkg)?;
                     } else {
                         gctx.shell().status("Compiling", &unit.pkg)?;

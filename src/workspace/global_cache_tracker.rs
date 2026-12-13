@@ -1544,7 +1544,7 @@ impl GlobalCacheTracker {
     /// `cutoff` (or that fail to parse). Objects referenced by live CAS
     /// index entries (unit outputs, dep-info, cached compiler output) are
     /// marked live.
-    fn mark_shared_storage_objects(
+    pub(crate) fn mark_shared_storage_objects(
         storage: &SharedStorageLayout,
         cutoff: u128,
         delete_paths: &mut Vec<PathBuf>,

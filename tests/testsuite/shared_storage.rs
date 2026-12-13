@@ -476,7 +476,8 @@ fn should_not_rebuild_when_output_mtimes_are_older_than_dependencies() {
         Some(str![[r#"
 [FRESH] bar v0.1.0
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+[CUTOFF] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s (1 cut off)
 
 "#]]),
     );

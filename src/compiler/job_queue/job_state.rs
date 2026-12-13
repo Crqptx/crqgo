@@ -190,6 +190,13 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.messages.push(Message::UnitCacheHit(self.id, key));
     }
 
+    /// Reports that this unit skipped rustc via `.rmeta` early cutoff
+    /// (its dependencies' API hashes were unchanged) and replayed its
+    /// cached output instead.
+    pub fn unit_cutoff(&self) {
+        self.messages.push(Message::UnitCutoff(self.id));
+    }
+
     /// Reports the peak resident set size (in bytes) of this unit's process,
     /// for the `--timings` report.
     pub fn peak_memory(&self, bytes: u64) {

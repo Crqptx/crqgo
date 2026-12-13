@@ -5,6 +5,7 @@ pub fn builtin() -> Vec<Command> {
         add::cli(),
         bench::cli(),
         build::cli(),
+        cache::cli(),
         check::cli(),
         clean::cli(),
         config::cli(),
@@ -51,6 +52,7 @@ pub fn builtin_exec(cmd: &str) -> Option<Exec> {
         "add" => add::exec,
         "bench" => bench::exec,
         "build" => build::exec,
+        "cache" => cache::exec,
         "check" => check::exec,
         "clean" => clean::exec,
         "config" => config::exec,
@@ -95,6 +97,7 @@ pub fn builtin_exec(cmd: &str) -> Option<Exec> {
 pub mod add;
 pub mod bench;
 pub mod build;
+pub mod cache;
 pub mod check;
 pub mod clean;
 pub mod config;

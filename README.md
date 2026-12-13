@@ -78,6 +78,66 @@ max-shared-storage-age = "30 days"
 max-build-dir-age = "14 days"
 ```
 
+### CLI output
+
+When invoked as `crqgo` (detected from the executable name, or forced with
+`CRQGO_UI=1`), help and version output are branded; invoked as `cargo`,
+output is byte-identical to upstream:
+
+```
+$ crqgo --help
+crqgo — High-speed, zero-bloat Rust build engine (CAS cache, early cutoff, ephemeral builds)
+
+Usage: crqgo [OPTIONS] [COMMAND]
+       crqgo [OPTIONS] -Zscript <MANIFEST_RS> [ARGS]...
+...
+    cache       Inspect and garbage-collect the shared CAS cache
+...
+```
+
+Builds use distinct status verbs — `Restoring` (bright cyan) for CAS
+restores, `Cutoff` (dimmed, `-v` only) for early-cutoff replays, and a
+`· N restored` suffix on the progress bar — and the `Finished` line carries
+a conditional receipt (counts and footprints appear only when active):
+
+```
+   Compiling lib_b v0.1.0 (/home/you/proj/lib_b)
+   Restoring serde v1.0.230
+     Cutoff lib_a v0.1.0 (/home/you/proj/lib_a)
+    Finished `dev` profile [unoptimized + full debuginfo] target(s) in 3.42s (28 restored from cache, 12 cut off)
+```
+
+Ephemeral builds always report their footprint
+(`(target 1.6MiB, ephemeral)`); verbose builds with `--thin` explicitly
+enabled (or under the branded UI) report `(target …, thin-pruned)`.
+`--message-format=json`, `--quiet`, non-TTY pipes, and `NO_COLOR` are
+unaffected: all branding stays on stderr, stdout JSON is unchanged, and
+`cargo`-named invocations keep the legacy rendering.
+
+### `crqgo cache`
+
+```
+$ crqgo cache
+Shared object storage (~/.cargo/storage/v1)
+  Objects:          4182 files (212.4MiB on disk, 61.0MiB referenced by live builds)
+  Index entries:    1204 keys
+  Build manifests:  38
+Workspace target/ (/home/you/proj/target)
+  Size:             1.4GiB (build/ 1.2GiB, incremental/ 180.0MiB, artifacts 24.0MiB)
+  Stale units:      57 unit dirs older than 14 days (312.0MiB reclaimable)
+Engine (crqgo defaults)
+  CAS restore:      on     Ephemeral: off     Thin pruning: on
+  Fine-grain locks: on     Checksum freshness: on
+
+Run `crqgo cache gc` to reclaim space (30d storage / 14d build-dir defaults).
+```
+
+`crqgo cache gc` garbage-collects shared storage and stale build
+directories, supporting `--dry-run`, `--max-shared-storage-age`, and
+`--max-build-dir-age` (defaults: 30 days / 14 days, honoring
+`cache.global-clean` config). It intentionally leaves the download cache
+to `cargo clean gc`.
+
 See [BENCHMARKS.md](BENCHMARKS.md) for side-by-side measurements against
 upstream Cargo (clean build, CAS restore, ephemeral footprint, and
 private-edit incremental check).

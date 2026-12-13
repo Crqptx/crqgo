@@ -86,6 +86,7 @@ mod corrupt_git;
 mod credential_process;
 mod cross_compile;
 mod cross_publish;
+mod crqgo_ui;
 mod custom_target;
 mod death;
 mod dep_info;

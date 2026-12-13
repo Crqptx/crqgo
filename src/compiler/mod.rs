@@ -266,6 +266,9 @@ fn compile<'gctx>(
             let restored_unit_output = cas_restore
                 .as_ref()
                 .map(|(_, entry)| entry.unit_output.clone());
+            if cas_restore.is_some() {
+                job.set_restored_from_cas();
+            }
 
             job.before(if job.has_early_cutoff() {
                 // Early-cutoff gate: deps have finished by the time this
@@ -284,6 +287,7 @@ fn compile<'gctx>(
                         .iter()
                         .all(|(dep_fp, recorded)| dep_fp.api_hash_value() == *recorded);
                     if unchanged {
+                        state.unit_cutoff();
                         replay_work.call(state)
                     } else {
                         // Mirror the fine-grain dirty-job wrap: unlock the

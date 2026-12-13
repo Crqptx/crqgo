@@ -318,6 +318,8 @@ static E2E_LITERAL_REDACTIONS: &[(&str, &str)] = &[
     ("[DOCUMENTING]", " Documenting"),
     ("[SCRAPING]", "    Scraping"),
     ("[FRESH]", "       Fresh"),
+    ("[CUTOFF]", "      Cutoff"),
+    ("[RESTORING]", "   Restoring"),
     ("[DIRTY]", "       Dirty"),
     ("[LOCKING]", "     Locking"),
     ("[UPDATING]", "    Updating"),

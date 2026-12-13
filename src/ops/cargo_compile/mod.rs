@@ -204,6 +204,14 @@ fn compile_ws<'a>(
         return Compilation::new(&bcx);
     }
     crate::workspace::gc::auto_gc(bcx.gctx, Some(bcx.ws.build_dir().into_path_unlocked()));
+    if let Some(ephemeral_dir) = ws.ephemeral_build_dir() {
+        bcx.gctx.shell().verbose(|shell| {
+            shell.note(format!(
+                "Ephemeral build directory: {} (deleted on exit)",
+                ephemeral_dir.display()
+            ))
+        })?;
+    }
     let build_runner = BuildRunner::new(&bcx)?;
     if options.build_config.dry_run {
         build_runner.dry_run()

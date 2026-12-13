@@ -211,7 +211,9 @@ pub fn get_version_string(is_verbose: bool) -> String {
     let mut version_string = format!("cargo {}\n", version);
     if is_verbose {
         version_string.push_str(&format!("release: {}\n", version.version));
-        version_string.push_str("fork: crqgo by Crqptx\n");
+        if crate::util::is_crqgo() {
+            version_string.push_str("fork: crqgo by Crqptx\n");
+        }
         if let Some(ref ci) = version.commit_info {
             version_string.push_str(&format!("commit-hash: {}\n", ci.commit_hash));
             version_string.push_str(&format!("commit-date: {}\n", ci.commit_date));
@@ -620,14 +622,20 @@ pub fn cli(gctx: &GlobalContext) -> Command {
         ColorChoice::CargoAuto => clap::ColorChoice::Auto,
     };
 
-    let usage = if is_rustup() {
-        color_print::cstr!(
+    let branded = crate::util::is_crqgo();
+    let usage = match (branded, is_rustup()) {
+        (true, true) => color_print::cstr!(
+            "<bright-cyan,bold>crqgo</> <cyan>[+toolchain] [OPTIONS] [COMMAND]</>\n       <bright-cyan,bold>crqgo</> <cyan>[+toolchain] [OPTIONS]</> <bright-cyan,bold>-Zscript</> <cyan><<MANIFEST_RS>> [ARGS]...</>"
+        ),
+        (true, false) => color_print::cstr!(
+            "<bright-cyan,bold>crqgo</> <cyan>[OPTIONS] [COMMAND]</>\n       <bright-cyan,bold>crqgo</> <cyan>[OPTIONS]</> <bright-cyan,bold>-Zscript</> <cyan><<MANIFEST_RS>> [ARGS]...</>"
+        ),
+        (false, true) => color_print::cstr!(
             "<bright-cyan,bold>cargo</> <cyan>[+toolchain] [OPTIONS] [COMMAND]</>\n       <bright-cyan,bold>cargo</> <cyan>[+toolchain] [OPTIONS]</> <bright-cyan,bold>-Zscript</> <cyan><<MANIFEST_RS>> [ARGS]...</>"
-        )
-    } else {
-        color_print::cstr!(
+        ),
+        (false, false) => color_print::cstr!(
             "<bright-cyan,bold>cargo</> <cyan>[OPTIONS] [COMMAND]</>\n       <bright-cyan,bold>cargo</> <cyan>[OPTIONS]</> <bright-cyan,bold>-Zscript</> <cyan><<MANIFEST_RS>> [ARGS]...</>"
-        )
+        ),
     };
 
     let styles = {
@@ -641,20 +649,38 @@ pub fn cli(gctx: &GlobalContext) -> Command {
             .invalid(style::INVALID)
     };
 
-    Command::new("cargo")
-        // Subcommands all count their args' display order independently (from 0),
-        // which makes their args interspersed with global args. This puts global args last.
-        //
-        // We also want these to come before auto-generated `--help`
-        .next_display_order(800)
-        .allow_external_subcommands(true)
-        .color(color)
-        .styles(styles)
-        // Provide a custom help subcommand for calling into man pages
-        .disable_help_subcommand(true)
-        .override_usage(usage)
-        .help_template(color_print::cstr!(
-            "\
+    let help_template = if branded {
+        color_print::cstr!("\
+crqgo — High-speed, zero-bloat Rust build engine (CAS cache, early cutoff, ephemeral builds)
+
+<bright-green,bold>Usage:</> {usage}
+
+<bright-green,bold>Options:</>
+{options}
+
+<bright-green,bold>Commands:</>
+    <bright-cyan,bold>build</>, <bright-cyan,bold>b</>    Compile the current package
+    <bright-cyan,bold>check</>, <bright-cyan,bold>c</>    Analyze the current package and report errors, but don't build object files
+    <bright-cyan,bold>cache</>       Inspect and garbage-collect the shared CAS cache
+    <bright-cyan,bold>clean</>       Remove the target directory
+    <bright-cyan,bold>doc</>, <bright-cyan,bold>d</>      Build this package's and its dependencies' documentation
+    <bright-cyan,bold>new</>         Create a new cargo package
+    <bright-cyan,bold>init</>        Create a new cargo package in an existing directory
+    <bright-cyan,bold>add</>         Add dependencies to a manifest file
+    <bright-cyan,bold>remove</>      Remove dependencies from a manifest file
+    <bright-cyan,bold>run</>, <bright-cyan,bold>r</>      Run a binary or example of the local package
+    <bright-cyan,bold>test</>, <bright-cyan,bold>t</>     Run the tests
+    <bright-cyan,bold>bench</>       Run the benchmarks
+    <bright-cyan,bold>update</>      Update dependencies listed in Cargo.lock
+    <bright-cyan,bold>search</>      Search registry for crates
+    <bright-cyan,bold>publish</>     Package and upload this package to the registry
+    <bright-cyan,bold>install</>     Install a Rust binary
+    <bright-cyan,bold>uninstall</>   Uninstall a Rust binary
+    <cyan>...</>         See all commands with <bright-cyan,bold>--list</>
+
+See '<bright-cyan,bold>crqgo help</> <cyan><<command>></>' for more information on a specific command.\n")
+    } else {
+        color_print::cstr!("\
 Rust's package manager
 
 <bright-green,bold>Usage:</> {usage}
@@ -681,8 +707,29 @@ Rust's package manager
     <bright-cyan,bold>uninstall</>   Uninstall a Rust binary
     <cyan>...</>         See all commands with <bright-cyan,bold>--list</>
 
-See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information on a specific command.\n",
-        ))
+See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information on a specific command.\n")
+    };
+
+    // Only override the bin name in branded mode: in legacy mode clap's
+    // argv0-derived name renders `cargo.exe` (redacted to `cargo[EXE]`
+    // in the term-SVG help snapshots), which must stay byte-identical.
+    let mut command = Command::new("cargo");
+    if branded {
+        command = command.bin_name("crqgo");
+    }
+    command
+        // Subcommands all count their args' display order independently (from 0),
+        // which makes their args interspersed with global args. This puts global args last.
+        //
+        // We also want these to come before auto-generated `--help`
+        .next_display_order(800)
+        .allow_external_subcommands(true)
+        .color(color)
+        .styles(styles)
+        // Provide a custom help subcommand for calling into man pages
+        .disable_help_subcommand(true)
+        .override_usage(usage)
+        .help_template(help_template)
         .arg(flag("version", "Print version info and exit").short('V'))
         .arg(flag("list", "List installed commands"))
         .arg(
@@ -701,7 +748,11 @@ See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information 
             .action(ArgAction::Count)
             .global(true),
         )
-        .arg(flag("quiet", "Do not print cargo log messages").short('q').global(true))
+        .arg(
+            flag("quiet", "Do not print cargo log messages")
+                .short('q')
+                .global(true),
+        )
         .arg(
             opt("color", "Coloring")
                 .value_name("WHEN")
@@ -728,54 +779,72 @@ See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information 
                 .global(true),
         )
         .arg(
-            flag("frozen", "Equivalent to specifying both --locked and --offline")
-                .help_heading(heading::MANIFEST_OPTIONS)
-                .global(true),
+            flag(
+                "frozen",
+                "Equivalent to specifying both --locked and --offline",
+            )
+            .help_heading(heading::MANIFEST_OPTIONS)
+            .global(true),
         )
         // Better suggestion for the unsupported short config flag.
-        .arg( Arg::new("unsupported-short-config-flag")
-            .help("")
-            .short('c')
-            .value_parser(UnknownArgumentValueParser::suggest_arg("--config"))
-            .action(ArgAction::SetTrue)
-            .global(true)
-            .hide(true))
-        .arg(multi_opt("config", "KEY=VALUE|PATH", "Override a configuration value").add(clap_complete::engine::ArgValueCompleter::new(
-                    clap_complete::engine::PathCompleter::any()
-                        .filter(|path| path.is_file() && path.extension() == Some(OsStr::new("toml"))),
-                )).global(true))
+        .arg(
+            Arg::new("unsupported-short-config-flag")
+                .help("")
+                .short('c')
+                .value_parser(UnknownArgumentValueParser::suggest_arg("--config"))
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .hide(true),
+        )
+        .arg(
+            multi_opt("config", "KEY=VALUE|PATH", "Override a configuration value")
+                .add(clap_complete::engine::ArgValueCompleter::new(
+                    clap_complete::engine::PathCompleter::any().filter(|path| {
+                        path.is_file() && path.extension() == Some(OsStr::new("toml"))
+                    }),
+                ))
+                .global(true),
+        )
         // Better suggestion for the unsupported lowercase unstable feature flag.
-        .arg( Arg::new("unsupported-lowercase-unstable-feature-flag")
-            .help("")
-            .short('z')
-            .value_parser(UnknownArgumentValueParser::suggest_arg("-Z"))
-            .action(ArgAction::SetTrue)
-            .global(true)
-            .hide(true))
-        .arg(Arg::new("unstable-features")
-            .help("Unstable (nightly-only) flags to Cargo, see 'cargo -Z help' for details")
-            .short('Z')
-            .value_name("FLAG")
-            .action(ArgAction::Append)
-            .global(true)
-        .add(clap_complete::ArgValueCandidates::new(|| {
-            let flags = CliUnstable::help();
-            flags.into_iter().map(|flag| {
-                clap_complete::CompletionCandidate::new(flag.0.replace("_", "-")).help(flag.1.map(|help| {
-                    help.into()
-                }))
-            }).collect()
-        })))
-        .add(clap_complete::engine::SubcommandCandidates::new(move || {
-            let mut candidates = get_toolchains_from_rustup()
-                .into_iter()
-                .map(|t| clap_complete::CompletionCandidate::new(t))
-                .collect::<Vec<_>>();
-            if let Ok(gctx) = new_gctx_for_completions() {
-                candidates.extend(get_command_candidates(&gctx));
-            }
-            candidates
-        }))
+        .arg(
+            Arg::new("unsupported-lowercase-unstable-feature-flag")
+                .help("")
+                .short('z')
+                .value_parser(UnknownArgumentValueParser::suggest_arg("-Z"))
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .hide(true),
+        )
+        .arg(
+            Arg::new("unstable-features")
+                .help("Unstable (nightly-only) flags to Cargo, see 'cargo -Z help' for details")
+                .short('Z')
+                .value_name("FLAG")
+                .action(ArgAction::Append)
+                .global(true)
+                .add(clap_complete::ArgValueCandidates::new(|| {
+                    let flags = CliUnstable::help();
+                    flags
+                        .into_iter()
+                        .map(|flag| {
+                            clap_complete::CompletionCandidate::new(flag.0.replace("_", "-"))
+                                .help(flag.1.map(|help| help.into()))
+                        })
+                        .collect()
+                })),
+        )
+        .add(clap_complete::engine::SubcommandCandidates::new(
+            move || {
+                let mut candidates = get_toolchains_from_rustup()
+                    .into_iter()
+                    .map(|t| clap_complete::CompletionCandidate::new(t))
+                    .collect::<Vec<_>>();
+                if let Ok(gctx) = new_gctx_for_completions() {
+                    candidates.extend(get_command_candidates(&gctx));
+                }
+                candidates
+            },
+        ))
         .subcommands(commands::builtin())
 }
 
