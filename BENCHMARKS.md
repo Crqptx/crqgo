@@ -68,3 +68,72 @@ At this graph size the avoided rustc invocations are offset by
 crqgo's planning/replay overhead, so wall time is a wash — the
 units-checked count is the direct measure of avoided compiler work,
 and it grows with graph depth on real codebases.
+
+## P0+P1 refresh (49f476426, 2026-12-13)
+
+After the four perf commits (`b750b307f` lazy CAS keys / fused
+affected-set / skip replay+ephemeral dedup; `9019e65d7` parse-once
+fingerprint cache / O(N) cutoff fixpoint / single-pass .rmeta masking;
+`bc3167f23` ready-heap / freshness priorities; `49f476426` ephemeral
+exit walks / stamp-trusted restore / storage FS-churn cuts), the same
+scenarios were re-measured on the same machine (12th Gen Intel
+i9-12900K, 32 GB RAM, Windows x86_64-pc-windows-msvc). The original
+bench workspaces/scripts were not retained in the repo, so minimal
+equivalents were reconstructed in `%TEMP%\crqgo-bench` from the
+descriptions above: `benchapp` (serde derive + serde_json +
+`core_lib` with a private `helper()`) and a 24-crate linear chain
+`lib1`..`lib24` under `chainapp` (+ serde_json). Resolved versions
+drifted (serde 1.0.230, serde_json 1.0.157 vs the original run's
+lockfile), so absolute times are not directly comparable to the
+pre-P0/P1 table above; deltas vs the same-session upstream baseline
+below are the comparable quantity. Each scenario: 3 repetitions,
+median reported (spread = slowest − fastest). Fresh seeded
+`CARGO_HOME` per rep (registry copied from the user cache, CAS
+storage empty, `CARGO_INCREMENTAL=0`); the CAS pair shares one
+`CARGO_HOME` across its two builds. crqgo itself needs
+`cargo +nightly` to build (stable rejects the user's `trim-paths`
+config); the release binary is `cargo 1.102.0 (49f476426,
+crqgo by Crqptx)` driving nightly `rustc 1.102.0-nightly
+(ac8310ba6 2026-11-09)`. The same-session upstream baseline is
+nightly cargo (`rustup run nightly cargo`, same rustc) — stable
+cargo 1.100.1 cannot run here at all (it rejects the global
+`trim-paths = "object"` config), which is exactly why the original
+table's upstream column is kept above as the historical baseline.
+
+| Scenario | before P0/P1 (doc) | after P0+P1, crqgo (median of 3) | same-session nightly upstream (median of 3) | Verdict |
+| --- | ---: | ---: | ---: | --- |
+| Small clean build, wall | 5.47 s (vs 4.62 s upstream, +18%) | 7.45 s (7.39–7.66) | 6.68 s (6.67–6.82) | tax ≈ **+12%** (was +18%) — improved but not gone; faster deps (newer serde) inflate both sides |
+| Small clean build, `target/` size | 56.70 MB | crqgo 56.51 MB | upstream nightly 42.87 MB | crqgo keeps **full debuginfo** where nightly upstream's profile line reads "unoptimized + debuginfo" — footprint parity claim no longer holds vs nightly; vs the original 1.100.1 baseline (56.96 MB) it is unchanged |
+| Second identical workspace (CAS) | 4.26 s, 10 units restored | 5.96 s (5.73–5.98), **3 units restored** (unicode-ident, memchr, itoa) | — | **regression in restore count**: serde/serde_core/serde_json/syn/zmij now compile instead of restoring (newer serde 1.0.230/serde_json 1.0.157 not in the seeded cache state the original run had, and/or P0 lazy-key path misses); still ~20% faster than a cold crqgo build |
+| Ephemeral build, wall | 4.36 s (≈ cold 5.47 s) | 7.36 s (7.22–7.59) vs cold 7.45 s | — | **below full build**: median ephemeral (7.36 s) < median cold (7.45 s), and every rep overlapped; direction confirmed, magnitude ~1% — within noise, treat as parity-to-slight-win |
+| Ephemeral build, `target/` size | 2.8 MB | 2.74 MB (vs 56.5 MB full) | — | unchanged (~95% smaller) |
+| Small private-edit `cargo check`, wall | 0.33 s (upstream 0.28 s) | 0.38 s (0.36–0.40), **1 unit** | 0.35 s (0.33–0.35), 2 units | units confirmed (1 vs 2); wall still slightly behind (fixed planning overhead) — unchanged within noise |
+| 24-crate clean build, wall | 4.95 s (vs 4.28 s upstream) | 4.58 s (4.58–5.45) | 4.10 s (4.05–4.46) | tax ≈ **+12%** (was +16%) — improved |
+| 24-crate `target/` size | 34.12 MB | 33.52 MB (upstream nightly 24.14 MB) | — | same full-debuginfo caveat as small workspace |
+| 24-crate private-edit `cargo check`, wall | 3.42 s, 1 unit (upstream 3.15 s, 25 units — wash) | 3.44 s (3.36–3.48), **1 unit** | 2.19 s (2.14–2.54), 25 units | **hypothesis refuted**: still 1 unit (cutoff works), but wall is **not** a win — crqgo median 3.44 s vs upstream 2.19 s (+57%). Planning/replay overhead still dominates at this graph size; P0/P1 did not close it. (Vs the *original* doc's upstream 3.15 s it is +9% — still no win.) |
+
+Reading the refresh:
+
+- **Cold-build tax down but not eliminated.** Vs the same-session
+  nightly upstream the tax is ~+12% on both workspaces (was +18% /
+  +16% vs cargo 1.100.1). Absolute crqgo times rose because the
+  resolved serde stack is newer/heavier; do not compare the
+  before/after absolutes directly.
+- **24-crate wall win: refuted.** Early cutoff still cuts 25 units
+  to 1, exactly as before, but the wall time did not flip to a win —
+  it remains behind upstream, and further behind the faster nightly
+  upstream baseline. The hypothesis that P0+P1 would make it "win
+  outright" is not supported by these runs.
+- **Ephemeral wall: directionally below full build** (median
+  7.36 s vs 7.45 s cold; all three ephemeral reps inside the cold
+  reps' range) — consistent with the P1 ephemeral-walk/dedup-skip
+  work, but the margin is ~1%, i.e. within run-to-run noise. Call it
+  parity with a slight edge, not a confirmed win.
+- **CAS restore regressed to 3 units** (was 10). The three restored
+  units are the same leaf crates (unicode-ident, memchr, itoa);
+  everything downstream of serde_core now compiles. Whether this is
+  a P0 lazy-key bug or just lockfile/registry drift (serde 1.0.230
+  was downloaded fresh during these runs — it is absent from the
+  seeded cache) needs a follow-up with a pinned, pre-warmed lockfile;
+  flagged here rather than hidden.
+
