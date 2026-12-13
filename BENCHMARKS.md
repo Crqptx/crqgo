@@ -104,7 +104,7 @@ table's upstream column is kept above as the historical baseline.
 | --- | ---: | ---: | ---: | --- |
 | Small clean build, wall | 5.47 s (vs 4.62 s upstream, +18%) | 7.45 s (7.39–7.66) | 6.68 s (6.67–6.82) | tax ≈ **+12%** (was +18%) — improved but not gone; faster deps (newer serde) inflate both sides |
 | Small clean build, `target/` size | 56.70 MB | crqgo 56.51 MB | upstream nightly 42.87 MB | crqgo keeps **full debuginfo** where nightly upstream's profile line reads "unoptimized + debuginfo" — footprint parity claim no longer holds vs nightly; vs the original 1.100.1 baseline (56.96 MB) it is unchanged |
-| Second identical workspace (CAS) | 4.26 s, 10 units restored | 5.96 s (5.73–5.98), **3 units restored** (unicode-ident, memchr, itoa) | — | **regression in restore count**: serde/serde_core/serde_json/syn/zmij now compile instead of restoring (newer serde 1.0.230/serde_json 1.0.157 not in the seeded cache state the original run had, and/or P0 lazy-key path misses); still ~20% faster than a cold crqgo build |
+| Second identical workspace (CAS) | 4.26 s, 10 units restored | 5.96 s (5.73–5.98), **3 units restored** (unicode-ident, memchr, itoa) | — | **fewer restores, by design**: serde/serde_core/serde_json/syn/zmij compile instead of restoring because each transitively depends on a build script (see below); still ~20% faster than a cold crqgo build |
 | Ephemeral build, wall | 4.36 s (≈ cold 5.47 s) | 7.36 s (7.22–7.59) vs cold 7.45 s | — | **below full build**: median ephemeral (7.36 s) < median cold (7.45 s), and every rep overlapped; direction confirmed, magnitude ~1% — within noise, treat as parity-to-slight-win |
 | Ephemeral build, `target/` size | 2.8 MB | 2.74 MB (vs 56.5 MB full) | — | unchanged (~95% smaller) |
 | Small private-edit `cargo check`, wall | 0.33 s (upstream 0.28 s) | 0.38 s (0.36–0.40), **1 unit** | 0.35 s (0.33–0.35), 2 units | units confirmed (1 vs 2); wall still slightly behind (fixed planning overhead) — unchanged within noise |
@@ -129,11 +129,22 @@ Reading the refresh:
   reps' range) — consistent with the P1 ephemeral-walk/dedup-skip
   work, but the margin is ~1%, i.e. within run-to-run noise. Call it
   parity with a slight edge, not a confirmed win.
-- **CAS restore regressed to 3 units** (was 10). The three restored
-  units are the same leaf crates (unicode-ident, memchr, itoa);
-  everything downstream of serde_core now compiles. Whether this is
-  a P0 lazy-key bug or just lockfile/registry drift (serde 1.0.230
-  was downloaded fresh during these runs — it is absent from the
-  seeded cache) needs a follow-up with a pinned, pre-warmed lockfile;
-  flagged here rather than hidden.
+- **CAS restore at 3 units** (was 10) — explained, not a regression
+  bug. `should_restore_from_cas` (`src/compiler/mod.rs:1044`) rejects
+  build-script-affected units; affectedness is computed at
+  `src/compiler/build_runner/compilation_files.rs:1068-1073` as
+  "is, or transitively depends on, a build-script run/compile". Every
+  missed unit (serde, serde_core, serde_json, syn, zmij) transitively
+  depends on a build script; only itoa/memchr/unicode-ident are
+  build-script-free leaves, and they are exactly the three restored.
+  The gate is deliberate (2699c199f). A pinned-lockfile follow-up at
+  0e5e76c33 still restored only 3 units, which rules out registry/
+  lockfile drift and P0 lazy-key misses as causes. Removing the gate
+  outright would be unsafe: the CAS key captures build-script
+  source/config (path packages via package fingerprint, compile flags
+  via dep keys) but not run-time env vars, external files, git state,
+  or `OUT_DIR` outputs, and lookup happens at planning/enqueue time
+  before a rerun script executes. A safe expansion would need to
+  hash build-script run outputs into the key (after the run job
+  finishes, moving lookup to job-run time) and bump `CAS_KEY_VERSION`.
 
