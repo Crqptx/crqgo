@@ -11,7 +11,7 @@ use snapbox::Redactions;
 use crate::prelude::*;
 
 #[cargo_test]
-fn disabled_without_unstable_flag() {
+fn enabled_by_default() {
     Package::new("bar", "0.1.0").publish();
 
     let p = project()
@@ -30,7 +30,36 @@ fn disabled_without_unstable_flag() {
         .file("src/lib.rs", "")
         .build();
 
+    // No `-Zshared-object-storage` flag: crqgo enables shared storage by default.
     p.cargo("build").run();
+
+    assert!(paths::home().join(".cargo/storage/v1").exists());
+}
+
+#[cargo_test]
+fn disabled_with_explicit_opt_out() {
+    Package::new("bar", "0.1.0").publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2015"
+
+                [dependencies]
+                bar = "0.1.0"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    p.cargo("build")
+        .arg("-Zshared-object-storage=no")
+        .masquerade_as_nightly_cargo(&["shared-object-storage"])
+        .run();
 
     assert!(!paths::home().join(".cargo/storage").exists());
 }
@@ -155,6 +184,9 @@ fn should_save_build_manifest() {
     shared_storage().assert_dir_layout(
         str![[r#"
 [ROOT]/home/.cargo/storage/v1/build-index/[HASH]
+[ROOT]/home/.cargo/storage/v1/index/[HASH]
+[ROOT]/home/.cargo/storage/v1/objects/[HASH]
+[ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
@@ -301,6 +333,10 @@ fn gc_preserves_artifacts_shared_with_live_manifest() {
         str![[r#"
 [ROOT]/home/.cargo/storage/v1/build-index/[HASH]
 [ROOT]/home/.cargo/storage/v1/build-index/[HASH]
+[ROOT]/home/.cargo/storage/v1/index/[HASH]
+[ROOT]/home/.cargo/storage/v1/index/[HASH]
+[ROOT]/home/.cargo/storage/v1/objects/[HASH]
+[ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
@@ -323,6 +359,29 @@ fn gc_preserves_artifacts_shared_with_live_manifest() {
         }
     }
 
+    // CAS index entries are also GC roots, so age the index entry for the
+    // unit whose outputs mention `baz` as well.
+    for entry in shared_storage().join("index").ls_r() {
+        if !entry.is_file() {
+            continue;
+        }
+        let Ok(contents) = fs::read_to_string(&entry) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(contents.as_bytes()) else {
+            continue;
+        };
+        let Some(unit_output) = value["unit_output"].as_str() else {
+            continue;
+        };
+        let Ok(unit_contents) = fs::read_to_string(object(unit_output)) else {
+            continue;
+        };
+        if unit_contents.contains("libbaz") {
+            entry.move_in_time(|_, _| (-30 * 24 * 3600, 0));
+        }
+    }
+
     p.cargo("clean gc --max-shared-storage-age=1day")
         .args(&["-Zgc", "-Zshared-object-storage"])
         .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
@@ -331,6 +390,9 @@ fn gc_preserves_artifacts_shared_with_live_manifest() {
     shared_storage().assert_dir_layout(
         str![[r#"
 [ROOT]/home/.cargo/storage/v1/build-index/[HASH]
+[ROOT]/home/.cargo/storage/v1/index/[HASH]
+[ROOT]/home/.cargo/storage/v1/objects/[HASH]
+[ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
 [ROOT]/home/.cargo/storage/v1/objects/[HASH]
@@ -443,6 +505,26 @@ fn skips_shared_storage_on_different_filesystems() {
         .arg("-Zshared-object-storage")
         .env("__CARGO_TEST_SHARED_STORAGE_DIFFERENT_FILESYSTEM", "1")
         .masquerade_as_nightly_cargo(&["shared-object-storage"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[DOWNLOADING] crates ...
+[DOWNLOADED] bar v0.1.0 (registry `dummy-registry`)
+[WARNING] shared object storage is disabled because CARGO_HOME and the build directory are on different filesystems; build artifacts will not be deduplicated (object storage and build-dir are on different file systems)
+[COMPILING] bar v0.1.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[WARNING] unused dependency `bar`
+ --> Cargo.toml:8:17
+  |
+8 |                 bar = "0.1.0"
+  |                 ^^^
+  |
+  = [NOTE] `cargo::unused_dependencies` is set to `warn` by default
+[HELP] consider removing the dependency on `bar`
+[WARNING] `foo` (manifest) generated 1 warning
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]])
         .run();
 
     assert!(

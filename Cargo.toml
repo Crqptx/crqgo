@@ -159,7 +159,7 @@ homepage = "https://doc.rust-lang.org/cargo/index.html"
 repository.workspace = true
 documentation = "https://docs.rs/cargo"
 description = """
-Cargo, a package manager for Rust.
+Cargo, a package manager for Rust (crqgo fork by Crqptx).
 """
 
 [dependencies]

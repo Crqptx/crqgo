@@ -52,6 +52,9 @@ pub struct BuildConfig {
     pub sbom: bool,
     /// Build compile time dependencies only, e.g., build scripts and proc macros
     pub compile_time_deps_only: bool,
+    /// Prune intermediate files (such as raw dep-info `.d` files) from unit
+    /// output directories after linking and shared-storage deduplication.
+    pub thin: bool,
 }
 
 fn default_parallelism() -> CargoResult<u32> {
@@ -132,6 +135,7 @@ impl BuildConfig {
             timing_report: false,
             sbom,
             compile_time_deps_only: false,
+            thin: cfg.thin.unwrap_or(true),
         })
     }
 

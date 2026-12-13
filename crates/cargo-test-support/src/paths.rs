@@ -390,6 +390,12 @@ fn build_dir_ignored_path_patterns() -> Vec<String> {
         "[..].dSYM/[..]",
         // Ignore Windows debug symbols files (.pdb)
         "[..].pdb",
+        // Ignore per-unit fine-grained locking files; fine-grain locking is
+        // enabled by default in crqgo, so these appear in every build-dir
+        // layout and would otherwise need to be repeated in every
+        // expectation. Locking behavior itself is covered by the
+        // `build_dir_fine_grain_locking` testsuite.
+        "[..]/.lock",
     ]
     .into_iter()
     .map(ToString::to_string)

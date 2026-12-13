@@ -7044,6 +7044,15 @@ fn should_include_deps_paths_of_lib_crate_type_with_proc_macro_true() {
 #[cargo_test]
 fn should_not_overwrite_hardlinked_files() {
     let p = project()
+        // Thin pruning (the default) deletes the raw dep-info `.d` files this
+        // test backs up, so opt out explicitly here.
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [build]
+            thin = false
+            "#,
+        )
         .file("src/lib.rs", "mod old;")
         .file("src/old.rs", "")
         .file("src/new.rs", "")

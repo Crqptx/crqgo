@@ -41,6 +41,61 @@ use crate::workspace::{
 };
 use crate::workspace::{EitherManifest, Package, SourceId, VirtualManifest};
 
+/// RAII guard that deletes an ephemeral build directory on drop.
+///
+/// Deletion is best-effort: failures are logged rather than propagated,
+/// since this runs during unwinding and process shutdown.
+#[derive(Debug)]
+struct EphemeralBuildDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for EphemeralBuildDirGuard {
+    fn drop(&mut self) {
+        if let Err(e) = paths::remove_dir_all(&self.path) {
+            let is_not_found = e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
+            if !is_not_found {
+                tracing::warn!(
+                    "failed to remove ephemeral build directory {}: {e}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Creates a unique per-invocation ephemeral build directory under
+/// `$CARGO_HOME/tmp/ephemeral-<pid>-<timestamp>`.
+///
+/// Placing it under `$CARGO_HOME` keeps it on the same filesystem as the
+/// shared object storage, so hardlink/reflink deduplication remains
+/// possible for ephemeral builds.
+fn create_ephemeral_build_dir(gctx: &GlobalContext) -> CargoResult<PathBuf> {
+    let tmp_root = gctx.cargo_home().join("tmp");
+    paths::create_dir_all_excluded_from_backups_atomic(tmp_root.as_path_unlocked())?;
+    let pid = std::process::id();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for attempt in 0u32.. {
+        let name = if attempt == 0 {
+            format!("ephemeral-{pid}-{timestamp}")
+        } else {
+            format!("ephemeral-{pid}-{timestamp}-{attempt}")
+        };
+        let path = tmp_root.join(name).into_path_unlocked();
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!("ephemeral build directory name collision loop is unbounded")
+}
+
 /// The core abstraction in Cargo for working with a workspace of crates.
 ///
 /// A workspace is often created very early on and then threaded through all
@@ -73,6 +128,18 @@ pub struct Workspace<'gctx> {
     /// Shared build directory for intermediate build artifacts.
     /// This directory may be shared between multiple workspaces.
     build_dir: Option<Filesystem>,
+
+    /// RAII guard for an ephemeral build directory (see
+    /// `build.ephemeral` / `--ephemeral`); deleted when this workspace is
+    /// dropped. The guard lives on `Workspace` (rather than on
+    /// `BuildContext`/`BuildRunner`) because test and doctest binaries are
+    /// executed by callers after compilation finishes, and they need the
+    /// build directory to still exist at that point.
+    ephemeral_guard: Option<EphemeralBuildDirGuard>,
+
+    /// Whether a warning about ignoring ephemeral mode in favor of an
+    /// explicitly configured `build.build-dir` has already been emitted.
+    ephemeral_conflict_warned: bool,
 
     /// List of members in this workspace with a listing of all their manifest
     /// paths. The packages themselves can be looked up through the `packages`
@@ -232,6 +299,10 @@ impl<'gctx> Workspace<'gctx> {
         ws.target_dir = gctx.target_dir()?;
         ws.build_dir = gctx.build_dir(ws.root_manifest())?;
 
+        if gctx.build_config()?.ephemeral.unwrap_or(false) {
+            ws.set_ephemeral_build_dir()?;
+        }
+
         ws.custom_metadata = ws
             .load_workspace_config()?
             .and_then(|cfg| cfg.custom_metadata);
@@ -252,6 +323,8 @@ impl<'gctx> Workspace<'gctx> {
             root_manifest: None,
             target_dir: None,
             build_dir: None,
+            ephemeral_guard: None,
+            ephemeral_conflict_warned: false,
             members: IndexSet::default(),
             member_ids: HashSet::default(),
             default_members: Vec::new(),
@@ -315,6 +388,32 @@ impl<'gctx> Workspace<'gctx> {
         ws.set_resolve_feature_unification(self.resolve_feature_unification);
         ws.set_requested_lockfile_path(self.requested_lockfile_path.clone());
         Ok(ws)
+    }
+
+    /// Use a unique per-invocation ephemeral build directory, deleting it
+    /// when this workspace is dropped.
+    ///
+    /// If `build.build-dir` is explicitly configured (in config or via
+    /// `CARGO_BUILD_BUILD_DIR`), the explicit directory wins and ephemeral
+    /// mode is ignored with a warning. There is no `--build-dir` CLI flag;
+    /// this covers the explicit-configuration cases.
+    pub fn set_ephemeral_build_dir(&mut self) -> CargoResult<()> {
+        if self.ephemeral_guard.is_some() {
+            return Ok(());
+        }
+        if self.gctx.build_config()?.build_dir.is_some() {
+            if !self.ephemeral_conflict_warned {
+                self.gctx.shell().warn(
+                    "ignoring `--ephemeral` because `build.build-dir` is explicitly configured",
+                )?;
+                self.ephemeral_conflict_warned = true;
+            }
+            return Ok(());
+        }
+        let path = create_ephemeral_build_dir(self.gctx)?;
+        self.ephemeral_guard = Some(EphemeralBuildDirGuard { path: path.clone() });
+        self.build_dir = Some(Filesystem::new(path));
+        Ok(())
     }
 
     fn set_resolve_behavior(&mut self) -> CargoResult<()> {

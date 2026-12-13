@@ -440,6 +440,20 @@
               "type": "null"
             }
           ]
+        },
+        "ephemeral": {
+          "description": "Use a unique per-invocation temporary build directory which is\ndeleted when the command exits, leaving only final artifacts.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "thin": {
+          "description": "Prune intermediate files (such as raw dep-info `.d` files) from unit\noutput directories after linking. Defaults to `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       }
     },
@@ -647,6 +661,20 @@
         },
         "max-git-db-age": {
           "description": "Any git clone older than this duration will be deleted from the git cache.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-shared-storage-age": {
+          "description": "Any build manifest older than this duration will be deleted from shared\nobject storage, along with objects only reachable from it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-build-dir-age": {
+          "description": "Any orphaned unit build directory whose fingerprint has not been used\nwithin this duration will be deleted from the workspace build\ndirectory, along with stale incremental subdirectories.",
           "type": [
             "string",
             "null"
@@ -1666,6 +1694,12 @@
             "null"
           ]
         },
+        "graphics": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "progress": {
           "anyOf": [
             {
@@ -1674,12 +1708,6 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "graphics": {
-          "type": [
-            "boolean",
-            "null"
           ]
         }
       }

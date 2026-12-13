@@ -220,6 +220,13 @@ pub struct GlobalCleanConfig {
     pub max_git_co_age: Option<String>,
     /// Any git clone older than this duration will be deleted from the git cache.
     pub max_git_db_age: Option<String>,
+    /// Any build manifest older than this duration will be deleted from shared
+    /// object storage, along with objects only reachable from it.
+    pub max_shared_storage_age: Option<String>,
+    /// Any orphaned unit build directory whose fingerprint has not been used
+    /// within this duration will be deleted from the workspace build
+    /// directory, along with stale incremental subdirectories.
+    pub max_build_dir_age: Option<String>,
 }
 
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
@@ -635,6 +642,12 @@ pub struct CargoBuildConfig {
     /// Unstable feature `-Zchecksum-freshness`.
     pub fingerprint: Option<FingerprintMethod>,
     pub build_std: Option<BuildStdConfig>,
+    /// Use a unique per-invocation temporary build directory which is
+    /// deleted when the command exits, leaving only final artifacts.
+    pub ephemeral: Option<bool>,
+    /// Prune intermediate files (such as raw dep-info `.d` files) from unit
+    /// output directories after linking. Defaults to `true`.
+    pub thin: Option<bool>,
 }
 
 /// Metrics collection for build analysis.

@@ -876,13 +876,13 @@ unstable_cli_options!(
     build_std: Option<Vec<String>>  = ("Enable Cargo to compile the standard library itself as part of a crate graph compilation"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
     build_std_features: Option<Vec<String>>  = ("Configure features enabled for the standard library itself when building the standard library"),
-    checksum_freshness: bool = ("Use a checksum to determine if output is fresh rather than filesystem mtime"),
+    checksum_freshness: Option<bool> = ("Use a checksum to determine if output is fresh rather than filesystem mtime (enabled by default in crqgo)"),
     codegen_backend: bool = ("Enable the `codegen-backend` option in profiles in .cargo/config.toml file"),
     direct_minimal_versions: bool = ("Resolve minimal dependency versions instead of maximum (direct dependencies only)"),
     dual_proc_macros: bool = ("Build proc-macros for both the host and the target"),
     feature_unification: bool = ("Enable new feature unification modes in workspaces"),
     features: Option<Vec<String>>,
-    fine_grain_locking: bool = ("Use fine grain locking instead of locking the entire build cache"),
+    fine_grain_locking: Option<bool> = ("Use fine grain locking instead of locking the entire build cache (enabled by default in crqgo)"),
     fix_edition: Option<FixEdition> = ("Permanently unstable edition migration helper"),
     gc: bool = ("Track cache usage and \"garbage collect\" unused files"),
     #[serde(deserialize_with = "deserialize_git_features")]
@@ -915,7 +915,7 @@ unstable_cli_options!(
     script: bool = ("Enable support for single-file, `.rs` packages"),
     section_timings: bool = ("Enable support for extended compilation sections in --timings output"),
     separate_nightlies: bool,
-    shared_object_storage: bool = ("Enable shared object storage"),
+    shared_object_storage: Option<bool> = ("Enable shared object storage (enabled by default in crqgo)"),
     skip_rustdoc_fingerprint: bool,
     target_applies_to_host: bool = ("Enable the `target-applies-to-host` key in the .cargo/config.toml file"),
     term_graphics: bool = ("Enable the `term.graphics` key in the .cargo/config.toml file"),
@@ -1241,6 +1241,34 @@ fn parse_gitoxide(
 }
 
 impl CliUnstable {
+    /// Whether shared object storage is enabled.
+    ///
+    /// `crqgo` enables this by default; it can be explicitly disabled with
+    /// `-Zshared-object-storage=no` or `shared-object-storage = false` in the
+    /// `[unstable]` table of `.cargo/config.toml`.
+    pub fn shared_object_storage_enabled(&self) -> bool {
+        self.shared_object_storage.unwrap_or(true)
+    }
+
+    /// Whether fine-grained locking is enabled.
+    ///
+    /// `crqgo` enables this by default; it can be explicitly disabled with
+    /// `-Zfine-grain-locking=no` or `fine-grain-locking = false` in the
+    /// `[unstable]` table of `.cargo/config.toml`.
+    pub fn fine_grain_locking_enabled(&self) -> bool {
+        self.fine_grain_locking.unwrap_or(true)
+    }
+
+    /// Whether checksum-based freshness is enabled.
+    ///
+    /// `crqgo` enables this by default (so `build.fingerprint = "content"`
+    /// needs no `-Zchecksum-freshness`); it can be explicitly disabled with
+    /// `-Zchecksum-freshness=no` or `checksum-freshness = false` in the
+    /// `[unstable]` table of `.cargo/config.toml`.
+    pub fn checksum_freshness_enabled(&self) -> bool {
+        self.checksum_freshness.unwrap_or(true)
+    }
+
     /// Parses `-Z` flags from the command line, and returns messages that warn
     /// if any flag has already been stabilized.
     pub fn parse(
@@ -1422,7 +1450,7 @@ impl CliUnstable {
             "direct-minimal-versions" => self.direct_minimal_versions = parse_empty(k, v)?,
             "dual-proc-macros" => self.dual_proc_macros = parse_empty(k, v)?,
             "feature-unification" => self.feature_unification = parse_empty(k, v)?,
-            "fine-grain-locking" => self.fine_grain_locking = parse_empty(k, v)?,
+            "fine-grain-locking" => self.fine_grain_locking = Some(parse_bool(k, v)?),
             "fix-edition" => {
                 let fe = v
                     .ok_or_else(|| anyhow::anyhow!("-Zfix-edition expected a value"))?
@@ -1465,8 +1493,8 @@ impl CliUnstable {
             "sbom" => self.sbom = parse_empty(k, v)?,
             "section-timings" => self.section_timings = parse_empty(k, v)?,
             "separate-nightlies" => self.separate_nightlies = parse_empty(k, v)?,
-            "shared-object-storage" => self.shared_object_storage = parse_empty(k, v)?,
-            "checksum-freshness" => self.checksum_freshness = parse_empty(k, v)?,
+            "shared-object-storage" => self.shared_object_storage = Some(parse_bool(k, v)?),
+            "checksum-freshness" => self.checksum_freshness = Some(parse_bool(k, v)?),
             "skip-rustdoc-fingerprint" => self.skip_rustdoc_fingerprint = parse_empty(k, v)?,
             "script" => self.script = parse_empty(k, v)?,
             "target-applies-to-host" => self.target_applies_to_host = parse_empty(k, v)?,

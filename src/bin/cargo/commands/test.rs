@@ -61,6 +61,8 @@ pub fn cli() -> Command {
         .arg_target_dir()
         .arg_unit_graph()
         .arg_timings()
+        .arg_ephemeral()
+        .arg_thin()
         .arg_manifest_path()
         .arg_ignore_rust_version()
         .after_help(color_print::cstr!(

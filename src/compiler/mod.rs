@@ -86,7 +86,7 @@ use self::trim_paths::trim_paths_args_rustdoc;
 use self::unit_graph::UnitDep;
 use crate::compiler::future_incompat::FutureIncompatReport;
 use crate::compiler::locking::LockKey;
-use crate::compiler::shared_storage::SharedStorage;
+use crate::compiler::shared_storage::{CasIndexEntry, InsertedUnitOutput, SharedStorage};
 use crate::compiler::timings::SectionTiming;
 use crate::context::FingerprintMethod;
 use crate::diagnostics::get_key_value;
@@ -204,27 +204,37 @@ fn compile<'gctx>(
         return Ok(());
     }
 
-    let lock = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+    let lock = if build_runner
+        .bcx
+        .gctx
+        .cli_unstable()
+        .fine_grain_locking_enabled()
+    {
         Some(build_runner.lock_manager.lock_shared(build_runner, unit)?)
     } else {
         None
     };
 
-    match build_runner
+    if build_runner
         .bcx
         .gctx
         .build_config()?
         .fingerprint
         .unwrap_or_default()
+        == FingerprintMethod::Content
+        && fingerprint::effective_fingerprint_method(build_runner)? == FingerprintMethod::Mtime
     {
-        FingerprintMethod::Content => {
-            if !build_runner.bcx.gctx.cli_unstable().checksum_freshness {
-                build_runner.bcx.gctx.shell().warn(
-                    r#"ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`"#,
-                )?;
-            }
+        let gctx = build_runner.bcx.gctx;
+        if !gctx.cli_unstable().checksum_freshness_enabled() {
+            gctx.shell().warn(
+                r#"ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`"#,
+            )?;
+        } else {
+            gctx.shell().warn(
+                "ignoring `build.fingerprint = \"content\"` because checksum-based \
+                 freshness requires a nightly rustc",
+            )?;
         }
-        FingerprintMethod::Mtime => {}
     }
 
     // If we are in `--compile-time-deps` and the given unit is not a compile time
@@ -243,7 +253,64 @@ fn compile<'gctx>(
         } else {
             let force = exec.force_rebuild(unit) || force_rebuild;
             let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
-            job.before(if job.freshness().is_dirty() {
+
+            // For dirty units that are eligible for CAS restore, check the
+            // shared-storage index before building the rustc work. The
+            // restore work falls back to the rustc work if materializing
+            // the cached outputs fails.
+            let cas_restore = if job.freshness().is_dirty() {
+                lookup_cas_restore(build_runner, unit)
+            } else {
+                None
+            };
+            let restored_unit_output = cas_restore
+                .as_ref()
+                .map(|(_, entry)| entry.unit_output.clone());
+
+            job.before(if job.has_early_cutoff() {
+                // Early-cutoff gate: deps have finished by the time this
+                // work runs (job-queue edges guarantee it), so compare each
+                // dep's newly computed `.rmeta` API hash against the atomic
+                // hash recorded when this unit was last built. Unchanged:
+                // replay cached output like a fresh unit. Changed: upgrade
+                // the fine-grain lock and compile for real.
+                let cutoff_deps = job.early_cutoff_deps().expect("early cutoff info").clone();
+                let rustc_work = rustc(build_runner, unit, exec)?;
+                let replay_work = replay_and_link_fresh(build_runner, unit)?;
+                let link_dirty_work = link_targets(build_runner, unit, false)?;
+                let lock_key = lock.clone();
+                Work::new(move |state| {
+                    let unchanged = cutoff_deps
+                        .iter()
+                        .all(|(dep_fp, recorded)| dep_fp.api_hash_value() == *recorded);
+                    if unchanged {
+                        replay_work.call(state)
+                    } else {
+                        // Mirror the fine-grain dirty-job wrap: unlock the
+                        // shared lock taken at enqueue time before taking
+                        // it exclusively (upgrading a shared flock in place
+                        // can deadlock, notably on Windows).
+                        let mut result = Ok(());
+                        if let Some(key) = &lock_key {
+                            result = state.lock_unlock(key);
+                            if result.is_ok() {
+                                result = state.lock_exclusive(key);
+                            }
+                        }
+                        if result.is_ok() {
+                            result = rustc_work.call(state);
+                        }
+                        if let Some(key) = &lock_key {
+                            let _ = state.downgrade_to_shared(key);
+                        }
+                        result.and_then(|_| link_dirty_work.call(state))
+                    }
+                })
+            } else if let Some((key, entry)) = cas_restore {
+                let fallback = rustc(build_runner, unit, exec)?;
+                let work = cas_restore_work(build_runner, unit, key, entry, fallback)?;
+                work.then(replay_and_link_fresh(build_runner, unit)?)
+            } else if job.freshness().is_dirty() {
                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
                     rustdoc(build_runner, unit)?
                 } else {
@@ -251,17 +318,8 @@ fn compile<'gctx>(
                 };
                 work.then(link_targets(build_runner, unit, false)?)
             } else {
-                let output_options = OutputOptions::for_fresh(build_runner, unit);
-                let manifest = ManifestErrorContext::new(build_runner, unit);
-                let work = replay_output_cache(
-                    unit.pkg.package_id(),
-                    manifest,
-                    &unit.target,
-                    build_runner.files().message_cache_path(unit),
-                    output_options,
-                );
                 // Need to link targets on both the dirty and fresh.
-                work.then(link_targets(build_runner, unit, true)?)
+                replay_and_link_fresh(build_runner, unit)?
             });
 
             if should_dedup_out_dir(build_runner, unit)
@@ -273,20 +331,56 @@ fn compile<'gctx>(
                     .join("output-hash");
                 let out_dir = build_runner.files().out_dir(unit);
 
+                let dep_info_path = fingerprint::dep_info_loc(build_runner, unit);
+                let output_cache_path = build_runner.files().message_cache_path(unit);
+                let cas_key = build_runner.files().cas_key(unit);
+
                 let add_deduplicate_step = |job: &mut Job| {
                     let cached_hash_file = cached_hash_file.clone();
                     let shared_storage = shared_storage.clone();
-                    job.after(Work::new(move |state| {
-                        if let Some(hash) = deduplicate_out_dir(&out_dir, &shared_storage) {
+                    let dep_info_path = dep_info_path.clone();
+                    let output_cache_path = output_cache_path.clone();
+                    let cas_key = cas_key.clone();
+                    // Run deduplication as post-finish work: `Finish(All)` is
+                    // sent as soon as the main work (rustc + link_targets)
+                    // completes, unblocking dependents immediately, while the
+                    // hashing/relinking runs afterwards on this job's thread.
+                    // The job queue drains post-finish work before saving the
+                    // shared-storage build manifest.
+                    job.after_finish(Work::new(move |state| {
+                        if let Some(inserted) = deduplicate_unit(
+                            &out_dir,
+                            Some(&dep_info_path),
+                            Some(&output_cache_path),
+                            &shared_storage,
+                        ) {
                             let mut f = File::create(&cached_hash_file)?;
-                            f.write_all(hash.as_bytes())?;
-                            state.add_object_storage_output(hash);
+                            f.write_all(inserted.unit_output.as_bytes())?;
+                            state.add_object_storage_output(inserted.unit_output.clone());
+                            if let Some(key) = &cas_key {
+                                let entry = CasIndexEntry {
+                                    unit_output: inserted.unit_output,
+                                    dep_info: inserted.dep_info,
+                                    output_cache: inserted.output_cache,
+                                };
+                                if let Err(err) = shared_storage.save_cas_index(key, &entry) {
+                                    debug!(?err, "failed to save CAS index entry for {key}");
+                                }
+                            }
                         }
                         Ok(())
                     }));
                 };
 
-                if job.freshness().is_dirty() {
+                if let Some(unit_output_hash) = &restored_unit_output {
+                    // Restored from CAS: outputs are already in shared
+                    // storage, so skip deduplication but still record the
+                    // unit output in this build's manifest so GC keeps it
+                    // alive.
+                    build_runner
+                        .object_storage_outputs
+                        .insert(unit_output_hash.clone());
+                } else if job.freshness().is_dirty() {
                     _ = std::fs::remove_file(&cached_hash_file);
 
                     add_deduplicate_step(&mut job);
@@ -307,12 +401,38 @@ fn compile<'gctx>(
                     add_deduplicate_step(&mut job);
                 }
             }
+
+            // Thin-target pruning: after linking (main work) and after
+            // shared-storage deduplication (earlier post-finish work),
+            // remove intermediate files from the unit output directory that
+            // Cargo itself no longer needs. Runs as post-finish work so it
+            // never delays dependents, and after dedup so the pruned files
+            // are still recorded in shared storage when eligible.
+            if build_runner.bcx.build_config.thin
+                && !unit.mode.is_doc()
+                && !unit.mode.is_doc_scrape()
+                // Artifact units deliver their output directory directly to
+                // dependents/users, so leave it intact.
+                && !unit.artifact.is_true()
+            {
+                let prune_paths = thin_prune_paths(build_runner, unit)?;
+                job.after_finish(Work::new(move |_state| {
+                    prune_out_dir_files(&prune_paths);
+                    Ok(())
+                }));
+            }
             job
         };
 
-        // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
+        // If fine-grain locking is enabled, we wrap the job with an upgrade to exclusive
         // lock before starting, then downgrade to a shared lock after the job is finished.
-        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty() {
+        if build_runner
+            .bcx
+            .gctx
+            .cli_unstable()
+            .fine_grain_locking_enabled()
+            && job.freshness().is_dirty()
+        {
             if let Some(lock) = lock {
                 // Here we unlock the current shared lock to avoid deadlocking with other cargo
                 // processes. Then we configure our compile job to take an exclusive lock
@@ -322,7 +442,16 @@ fn compile<'gctx>(
                 // other cargo from re-compiling while we are still using the unit.
                 build_runner.lock_manager.unlock(&lock)?;
                 job.before(prebuild_lock_exclusive(lock.clone()));
-                job.after(downgrade_lock_to_shared(lock));
+                if job.has_post_finish() {
+                    // Keep the exclusive lock until post-finish work (e.g.
+                    // shared-storage deduplication, which runs after
+                    // dependents are unblocked) has completed, so another
+                    // Cargo process cannot start recompiling this unit and
+                    // wipe its output directory mid-deduplication.
+                    job.after_finish(downgrade_lock_to_shared(lock));
+                } else {
+                    job.after(downgrade_lock_to_shared(lock));
+                }
             }
         }
 
@@ -407,6 +536,26 @@ fn rustc(
         .unwrap_or_else(|| build_runner.bcx.gctx.cwd())
         .to_path_buf();
     let timestamp_file = build_runner.files().timestamp_file(unit);
+    let fingerprint = build_runner.fingerprints.get(unit).cloned();
+    let rmeta_paths: Vec<PathBuf> = build_runner
+        .outputs(unit)?
+        .iter()
+        .filter(|output| output.flavor == FileFlavor::Rmeta)
+        .map(|output| output.path.clone())
+        .collect();
+    let api_hash_target = match (&fingerprint, rmeta_paths.first()) {
+        (Some(fp), Some(rmeta_path)) => Some(fingerprint::ApiHashTarget {
+            fingerprint: Arc::clone(fp),
+            rmeta_path: rmeta_path.clone(),
+            dep_info_path: dep_info_loc.clone(),
+            pkg_root: pkg_root.clone(),
+            build_root: build_dir.clone(),
+            ws_root: ws_root.clone(),
+            rustc_version: build_runner.bcx.rustc().version.to_string(),
+            raw_dep_info_path: Some(rustc_dep_info_loc.clone()),
+        }),
+        _ => None,
+    };
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let is_local = unit.is_local();
     let sbom_files = build_runner.sbom_output_files(unit)?;
@@ -464,7 +613,21 @@ fn rustc(
         // Finally, if custom environment variables have been produced by
         // previous build scripts, we include them in the rustc invocation.
         if let Some(build_scripts) = build_scripts {
-            let script_outputs = build_script_outputs.lock().unwrap();
+            // Snapshot the relevant build script outputs under the lock,
+            // then drop it before sorting paths and formatting `-L`/`-l`/
+            // `-C link-arg=` flags, so concurrent job starts are not
+            // serialized behind this unit's argument construction.
+            let script_outputs = {
+                let outputs = build_script_outputs.lock().unwrap();
+                outputs.snapshot(
+                    build_scripts
+                        .to_link
+                        .iter()
+                        .map(|key| key.1)
+                        .chain(build_scripts.plugins.iter().map(|key| key.1))
+                        .chain(script_metadatas.iter().flatten().copied()),
+                )
+            };
             add_native_deps(
                 &mut rustc,
                 &script_outputs,
@@ -557,6 +720,16 @@ fn rustc(
 
         // Exec should never return with success *and* generate an error.
         debug_assert_eq!(output_options.errors_seen, 0);
+
+        // Record the `.rmeta` API hash for downstream early cutoff. This
+        // runs before the chained fingerprint-write work, so the new hash
+        // is what gets persisted (and what dependents' runtime gates
+        // compare against).
+        if let Some(target) = &api_hash_target
+            && let Some(api_hash) = target.compute()
+        {
+            target.fingerprint.set_api_hash(api_hash);
+        }
 
         if rustc_dep_info_loc.exists() {
             fingerprint::translate_dep_info(
@@ -683,7 +856,11 @@ fn downgrade_lock_to_shared(lock: LockKey) -> Work {
 }
 
 fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    build_runner.bcx.gctx.cli_unstable().shared_object_storage
+    build_runner
+        .bcx
+        .gctx
+        .cli_unstable()
+        .shared_object_storage_enabled()
         // We don't deduplicate local units as they are more likely to change frequently
         // leaving behind objects that will likely never be used again.
         && !unit.is_local()
@@ -694,16 +871,204 @@ fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool
         && !unit.mode.is_run_custom_build()
 }
 
+/// Collects the intermediate files to prune from a unit's output directory
+/// in thin mode.
+///
+/// The raw rustc dep-info `.d` file in the output directory is always
+/// pruned: Cargo's freshness tracking uses the translated binary dep-info
+/// in the fingerprint directory, and uplifted artifacts get their own `.d`
+/// from `output_depinfo` when needed.
+///
+/// Auxiliary outputs (such as Windows import libraries) are only pruned
+/// when they were not uplifted and the unit is a root unit with no
+/// dependents in this build; dependency units may still need them when
+/// dependents link.
+fn thin_prune_paths(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Vec<PathBuf>> {
+    let files = build_runner.files();
+    let dep_info_name = match files.metadata(unit).c_extra_filename() {
+        Some(c_extra_filename) => {
+            format!("{}-{}.d", unit.target.crate_name(), c_extra_filename)
+        }
+        None => format!("{}.d", unit.target.crate_name()),
+    };
+    let mut paths = vec![files.output_dir(unit).join(dep_info_name)];
+
+    if build_runner.bcx.roots.iter().any(|root| root == unit) {
+        for output in build_runner.outputs(unit)?.iter() {
+            if output.flavor == FileFlavor::Auxiliary && output.hardlink.is_none() {
+                paths.push(output.path.clone());
+            }
+        }
+    }
+
+    Ok(paths)
+}
+
+/// Best-effort removal of pruned intermediate files.
+fn prune_out_dir_files(paths: &[PathBuf]) {
+    for path in paths {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                debug!(?path, ?e, "failed to prune intermediate file in thin mode");
+            }
+        }
+    }
+}
+
 #[tracing::instrument(skip_all)]
-fn deduplicate_out_dir(out_dir: &Path, shared_storage: &SharedStorage) -> Option<String> {
-    match shared_storage.insert_or_dedup_out_dir(out_dir) {
-        Ok(hash) => Some(hash),
+fn deduplicate_unit(
+    out_dir: &Path,
+    dep_info: Option<&Path>,
+    output_cache: Option<&Path>,
+    shared_storage: &SharedStorage,
+) -> Option<InsertedUnitOutput> {
+    match shared_storage.insert_or_dedup_unit(out_dir, dep_info, output_cache) {
+        Ok(inserted) => Some(inserted),
         Err(err) => {
             // couldn't deduplicate, but we can continue the build
             debug!(?out_dir, ?err, "failed to insert file into object storage");
             None
         }
     }
+}
+
+/// Whether a unit may be restored from the shared CAS instead of running
+/// rustc.
+fn should_restore_from_cas(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    // A rustc wrapper (e.g. sccache) may itself cache or transform the
+    // invocation; don't second-guess it.
+    let rustc = build_runner.bcx.rustc();
+    rustc.wrapper.is_none()
+        && rustc.workspace_wrapper.is_none()
+        && build_runner.files().shared_storage().is_some()
+        && !unit.is_local()
+        && !unit.is_std
+        && matches!(
+            unit.mode,
+            CompileMode::Build | CompileMode::Check { test: false }
+        )
+        && !unit.target.is_custom_build()
+        && !unit.target.proc_macro()
+        && !unit.skip_non_compile_time_dep
+        && !unit.artifact.is_true()
+}
+
+/// Looks up a complete CAS entry for a dirty, restore-eligible unit.
+fn lookup_cas_restore(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<(String, CasIndexEntry)> {
+    if !should_restore_from_cas(build_runner, unit) {
+        return None;
+    }
+    let storage = build_runner.files().shared_storage()?;
+    let key = build_runner.files().cas_key(unit)?;
+    let entry = storage.lookup_cas(&key)?;
+    if !storage.cas_entry_complete(&entry) {
+        debug!(?key, "CAS entry incomplete, falling back to rustc");
+        return None;
+    }
+    Some((key, entry))
+}
+
+/// Builds the work that restores a unit's outputs from the CAS, falling
+/// back to running rustc (`fallback`) if restoration fails for any reason.
+fn cas_restore_work(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    key: String,
+    entry: CasIndexEntry,
+    fallback: Work,
+) -> CargoResult<Work> {
+    let dep_info_dest = fingerprint::dep_info_loc(build_runner, unit);
+    let files = build_runner.files();
+    let storage = files
+        .shared_storage()
+        .expect("CAS restore requires shared storage");
+    let root = files.output_dir(unit);
+    let output_cache_dest = files.message_cache_path(unit);
+    let timestamp_file = files.timestamp_file(unit);
+    let cached_hash_file = files.fingerprint_dir(unit).join("output-hash");
+    let unit_output_hash = entry.unit_output.clone();
+    // Preserve the `.rmeta` API hash across CAS restore so downstream
+    // early cutoff keeps working: recompute it from the restored file.
+    let fingerprint = build_runner.fingerprints.get(unit).cloned();
+    let rmeta_paths: Vec<PathBuf> = build_runner
+        .outputs(unit)?
+        .iter()
+        .filter(|output| output.flavor == FileFlavor::Rmeta)
+        .map(|output| output.path.clone())
+        .collect();
+    let api_hash_target = match (&fingerprint, rmeta_paths.first()) {
+        (Some(fp), Some(rmeta_path)) => Some(fingerprint::ApiHashTarget {
+            fingerprint: Arc::clone(fp),
+            rmeta_path: rmeta_path.clone(),
+            dep_info_path: dep_info_dest.clone(),
+            pkg_root: unit.pkg.root().to_path_buf(),
+            build_root: build_runner.bcx.ws.build_dir().into_path_unlocked(),
+            ws_root: build_runner.bcx.ws.root().to_path_buf(),
+            rustc_version: build_runner.bcx.rustc().version.to_string(),
+            raw_dep_info_path: Some(root.join(
+                match build_runner.files().metadata(unit).c_extra_filename() {
+                    Some(extra) => format!("{}-{}.d", unit.target.crate_name(), extra),
+                    None => format!("{}.d", unit.target.crate_name()),
+                },
+            )),
+        }),
+        _ => None,
+    };
+
+    Ok(Work::new(move |state| {
+        let restored = (|| -> CargoResult<()> {
+            paths::set_invocation_time(&timestamp_file)?;
+            // Wipe and recreate the output directory first: never mutate
+            // files that may be hardlinked into shared storage.
+            paths::remove_dir_all(&root)?;
+            paths::create_dir_all(&root)?;
+            storage.restore_unit_output(&entry, &root, &dep_info_dest, &output_cache_dest)?;
+            Ok(())
+        })();
+
+        match restored {
+            Ok(()) => {
+                if let Some(target) = &api_hash_target
+                    && let Some(api_hash) = target.compute()
+                {
+                    target.fingerprint.set_api_hash(api_hash);
+                }
+                if let Err(err) = (|| -> CargoResult<()> {
+                    let mut f = File::create(&cached_hash_file)?;
+                    f.write_all(unit_output_hash.as_bytes())?;
+                    Ok(())
+                })() {
+                    debug!(?err, "failed to write CAS output-hash file");
+                }
+                state.unit_cache_hit(key.clone());
+                Ok(())
+            }
+            Err(err) => {
+                debug!(?err, "CAS restore failed, falling back to rustc");
+                fallback.call(state)
+            }
+        }
+    }))
+}
+
+/// Replays a fresh unit's cached compiler output and links its targets.
+/// Shared by the fresh path, CAS restore, and the early-cutoff gate.
+fn replay_and_link_fresh(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
+    let output_options = OutputOptions::for_fresh(build_runner, unit);
+    let manifest = ManifestErrorContext::new(build_runner, unit);
+    let work = replay_output_cache(
+        unit.pkg.package_id(),
+        manifest,
+        &unit.target,
+        build_runner.files().message_cache_path(unit),
+        output_options,
+    );
+    Ok(work.then(link_targets(build_runner, unit, true)?))
 }
 
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
@@ -899,19 +1264,8 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     if gctx.cli_unstable().binary_dep_depinfo {
         base.arg("-Z").arg("binary-dep-depinfo");
     }
-    if build_runner.bcx.gctx.cli_unstable().checksum_freshness {
-        match build_runner
-            .bcx
-            .gctx
-            .build_config()?
-            .fingerprint
-            .unwrap_or_default()
-        {
-            FingerprintMethod::Content => {
-                base.arg("-Z").arg("checksum-hash-algorithm=blake3");
-            }
-            FingerprintMethod::Mtime => {}
-        }
+    if fingerprint::effective_fingerprint_method(build_runner)? == FingerprintMethod::Content {
+        base.arg("-Z").arg("checksum-hash-algorithm=blake3");
     }
 
     if is_primary {
@@ -1000,19 +1354,8 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         arg.push(rustdoc_dep_info_loc(build_runner, unit));
         rustdoc.arg(arg);
 
-        if build_runner.bcx.gctx.cli_unstable().checksum_freshness {
-            match build_runner
-                .bcx
-                .gctx
-                .build_config()?
-                .fingerprint
-                .unwrap_or_default()
-            {
-                FingerprintMethod::Content => {
-                    rustdoc.arg("-Z").arg("checksum-hash-algorithm=blake3");
-                }
-                FingerprintMethod::Mtime => {}
-            }
+        if fingerprint::effective_fingerprint_method(build_runner)? == FingerprintMethod::Content {
+            rustdoc.arg("-Z").arg("checksum-hash-algorithm=blake3");
         }
     } else if build_runner.bcx.gctx.cli_unstable().rustdoc_mergeable_info && !wants_json_output {
         // toolchain resources are written at the end, at the same time as merging
@@ -1156,11 +1499,13 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
     }
 
     Ok(Work::new(move |state| {
-        add_custom_flags(
-            &mut rustdoc,
-            &build_script_outputs.lock().unwrap(),
-            script_metadatas,
-        )?;
+        // Snapshot under the lock, then format flags without holding it
+        // (see the rustc work above).
+        let script_outputs = {
+            let outputs = build_script_outputs.lock().unwrap();
+            outputs.snapshot(script_metadatas.iter().flatten().copied())
+        };
+        add_custom_flags(&mut rustdoc, &script_outputs, script_metadatas)?;
 
         // Add the output of scraped examples to the rustdoc command.
         // This action must happen after the unit's dependencies have finished,

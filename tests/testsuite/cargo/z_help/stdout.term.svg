@@ -38,7 +38,7 @@
 </tspan>
     <tspan x="10px" y="208px"><tspan>    -Z build-std-features          Configure features enabled for the standard library itself when building the standard library</tspan>
 </tspan>
-    <tspan x="10px" y="226px"><tspan>    -Z checksum-freshness          Use a checksum to determine if output is fresh rather than filesystem mtime</tspan>
+    <tspan x="10px" y="226px"><tspan>    -Z checksum-freshness          Use a checksum to determine if output is fresh rather than filesystem mtime (enabled by default in crqgo)</tspan>
 </tspan>
     <tspan x="10px" y="244px"><tspan>    -Z codegen-backend             Enable the `codegen-backend` option in profiles in .cargo/config.toml file</tspan>
 </tspan>
@@ -48,7 +48,7 @@
 </tspan>
     <tspan x="10px" y="298px"><tspan>    -Z feature-unification         Enable new feature unification modes in workspaces</tspan>
 </tspan>
-    <tspan x="10px" y="316px"><tspan>    -Z fine-grain-locking          Use fine grain locking instead of locking the entire build cache</tspan>
+    <tspan x="10px" y="316px"><tspan>    -Z fine-grain-locking          Use fine grain locking instead of locking the entire build cache (enabled by default in crqgo)</tspan>
 </tspan>
     <tspan x="10px" y="334px"><tspan>    -Z fix-edition                 Permanently unstable edition migration helper</tspan>
 </tspan>
@@ -106,7 +106,7 @@
 </tspan>
     <tspan x="10px" y="820px"><tspan>    -Z section-timings             Enable support for extended compilation sections in --timings output</tspan>
 </tspan>
-    <tspan x="10px" y="838px"><tspan>    -Z shared-object-storage       Enable shared object storage</tspan>
+    <tspan x="10px" y="838px"><tspan>    -Z shared-object-storage       Enable shared object storage (enabled by default in crqgo)</tspan>
 </tspan>
     <tspan x="10px" y="856px"><tspan>    -Z target-applies-to-host      Enable the `target-applies-to-host` key in the .cargo/config.toml file</tspan>
 </tspan>

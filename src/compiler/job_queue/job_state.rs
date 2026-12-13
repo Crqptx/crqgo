@@ -8,6 +8,7 @@ use std::sync::Arc;
 use cargo_util::ProcessBuilder;
 
 use super::{Artifact, DiagDedupe, Job, JobId, Message};
+
 use crate::compiler::future_incompat::FutureBreakageItem;
 use crate::compiler::locking::LockKey;
 use crate::compiler::timings::SectionTiming;
@@ -52,6 +53,12 @@ pub struct JobState<'a, 'gctx> {
     /// sending a double message later on.
     rmeta_required: Cell<bool>,
 
+    // Note: the `.rmeta` API hash for early cutoff is computed by the
+    // rustc work after the invocation succeeds (see `rustc` in
+    // `compiler/mod.rs`), not here: computing it at `rmeta_produced` time
+    // would race with dependents' fingerprint writes and use a dep-info
+    // that may not exist yet on the first build. Early-cutoff gate jobs
+    // therefore wait for dep `Artifact::All` completion in the job queue.
     /// Manages locks for build units when fine grain locking is enabled.
     lock_manager: Arc<LockManager>,
 
@@ -161,6 +168,10 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.lock_manager.lock(lock)
     }
 
+    pub fn lock_unlock(&self, lock: &LockKey) -> CargoResult<()> {
+        self.lock_manager.unlock(lock)
+    }
+
     pub fn downgrade_to_shared(&self, lock: &LockKey) -> CargoResult<()> {
         self.lock_manager.downgrade_to_shared(lock)
     }
@@ -173,6 +184,12 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.messages.push(Message::ObjectStorageOutput(hash));
     }
 
+    /// Reports that this unit was restored from the shared CAS instead of
+    /// running rustc, keyed by the deterministic CAS input key.
+    pub fn unit_cache_hit(&self, key: String) {
+        self.messages.push(Message::UnitCacheHit(self.id, key));
+    }
+
     /// Reports the peak resident set size (in bytes) of this unit's process,
     /// for the `--timings` report.
     pub fn peak_memory(&self, bytes: u64) {
@@ -181,6 +198,13 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
 
     /// Drives a [`Job`] to finish. This ensures that a [`Message::Finish`] is
     /// sent even if our job panics.
+    ///
+    /// Any post-finish work (see [`Job::after_finish`]) runs *after* the
+    /// `Finish(All)` message is sent, so that dependents are unblocked as
+    /// soon as the main work (including linking targets) is done. The
+    /// coordinator is notified with [`Message::PostFinishPending`] before
+    /// `Finish(All)` and [`Message::PostFinishDone`] afterwards, so it can
+    /// wait for post-finish work to drain before finishing the build.
     pub(super) fn run_to_finish(self, job: Job) {
         // Use a DropGuard to guarantee that
         // a `Finish` message is sent even if our job panics.
@@ -191,7 +215,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             self.messages
                 .push(Message::Finish(self.id, Artifact::All, err));
         });
-        let result = job.run(&self);
+        let (result, post_finish) = job.run_main(&self);
 
         // If the `rmeta_required` wasn't consumed but it was set
         // previously, then we either have:
@@ -210,9 +234,29 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
                 .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
         }
 
+        // Post-finish work only runs when the main work succeeded, mirroring
+        // how `Work::then` short-circuits on error.
+        let post_finish = if result.is_ok() { post_finish } else { None };
+        if post_finish.is_some() {
+            self.messages.push(Message::PostFinishPending(self.id));
+        }
+
         DropGuard::dismiss(on_panic);
         self.messages
             .push(Message::Finish(self.id, Artifact::All, result));
+
+        if let Some(work) = post_finish {
+            // Guarantee the coordinator is notified even if post-finish
+            // work panics, so the drain loop cannot hang.
+            let on_post_panic = DropGuard::new((), |()| {
+                self.messages.push(Message::PostFinishDone(self.id));
+            });
+            if let Err(err) = work.call(&self) {
+                tracing::warn!("post-finish work for job {} failed: {err:?}", self.id);
+            }
+            DropGuard::dismiss(on_post_panic);
+            self.messages.push(Message::PostFinishDone(self.id));
+        }
     }
 
     pub fn future_incompat_report(&self, report: Vec<FutureBreakageItem>) {

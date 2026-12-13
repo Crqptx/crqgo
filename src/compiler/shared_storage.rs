@@ -44,6 +44,18 @@ impl SharedStorage {
     }
 
     pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<String> {
+        Ok(self.insert_or_dedup_unit(out_dir, None, None)?.unit_output)
+    }
+
+    /// Inserts (or deduplicates) every file in a unit's output directory,
+    /// plus optionally the unit's translated dep-info and cached compiler
+    /// output files from its fingerprint directory, into object storage.
+    pub fn insert_or_dedup_unit(
+        &self,
+        out_dir: &Path,
+        dep_info: Option<&Path>,
+        output_cache: Option<&Path>,
+    ) -> CargoResult<InsertedUnitOutput> {
         let mut objects = BTreeMap::new();
         for entry in walkdir::WalkDir::new(out_dir) {
             let Ok(entry) = entry else {
@@ -69,7 +81,150 @@ impl SharedStorage {
             paths::write_atomic(path, buf)?;
         }
 
-        Ok(unit_output_hash)
+        let dep_info_hash = match dep_info {
+            Some(path) if path.exists() => Some(self.insert_extra_file(path)?.to_hex().to_string()),
+            _ => None,
+        };
+        let output_cache_hash = match output_cache {
+            Some(path) if path.exists() => Some(self.insert_extra_file(path)?.to_hex().to_string()),
+            _ => None,
+        };
+
+        Ok(InsertedUnitOutput {
+            unit_output: unit_output_hash,
+            dep_info: dep_info_hash,
+            output_cache: output_cache_hash,
+        })
+    }
+
+    /// Looks up a CAS index entry by its deterministic input key.
+    pub fn lookup_cas(&self, key: &str) -> Option<CasIndexEntry> {
+        let path = self.layout.index_entry(key);
+        let contents = std::fs::read(&path).ok()?;
+        match serde_json::from_slice(&contents) {
+            Ok(entry) => Some(entry),
+            Err(err) => {
+                trace!(?err, key, "ignoring corrupt CAS index entry");
+                None
+            }
+        }
+    }
+
+    /// Records the mapping from an input key to a unit's stored outputs.
+    pub fn save_cas_index(&self, key: &str, entry: &CasIndexEntry) -> CargoResult<()> {
+        let path = self.layout.index_entry(key);
+        create_dir_all(path.parent().unwrap())?;
+        let buf = serde_json::to_vec(entry)?;
+        paths::write_atomic(path, buf)?;
+        Ok(())
+    }
+
+    /// Whether every object referenced by a CAS index entry exists.
+    pub fn cas_entry_complete(&self, entry: &CasIndexEntry) -> bool {
+        if !self.unit_output_exists(&entry.unit_output) {
+            return false;
+        }
+        if entry
+            .dep_info
+            .as_deref()
+            .is_some_and(|h| !self.unit_output_exists(h))
+        {
+            return false;
+        }
+        if entry
+            .output_cache
+            .as_deref()
+            .is_some_and(|h| !self.unit_output_exists(h))
+        {
+            return false;
+        }
+        // Materializing requires the file list, so the unit output object
+        // must be readable and every file object it references must exist.
+        // A dep-info object is required for a usable restore: freshness for
+        // the restored unit is driven by it.
+        if entry.dep_info.is_none() {
+            return false;
+        }
+        match self.read_unit_output(&entry.unit_output) {
+            Some(unit_output) => unit_output
+                .objects
+                .values()
+                .all(|h| self.unit_output_exists(h)),
+            None => false,
+        }
+    }
+
+    /// Reads and parses a [`UnitOutputEntry`] object.
+    pub fn read_unit_output(&self, hash: &str) -> Option<UnitOutputEntry> {
+        let path = self.layout.object(hash);
+        let contents = std::fs::read(path).ok()?;
+        serde_json::from_slice(&contents).ok()
+    }
+
+    /// Restores a unit's outputs from a CAS index entry.
+    ///
+    /// Materializes every file in the unit output object into `out_dir`
+    /// (which the caller must have wiped and recreated), restores the
+    /// translated dep-info to `dep_info_dest`, and the cached compiler
+    /// output to `output_cache_dest` when present.
+    pub fn restore_unit_output(
+        &self,
+        entry: &CasIndexEntry,
+        out_dir: &Path,
+        dep_info_dest: &Path,
+        output_cache_dest: &Path,
+    ) -> CargoResult<()> {
+        let unit_output = self
+            .read_unit_output(&entry.unit_output)
+            .ok_or_else(|| anyhow::anyhow!("missing CAS unit output {}", entry.unit_output))?;
+        for (rel_path, hash) in &unit_output.objects {
+            let dest = out_dir.join(rel_path);
+            self.materialize_object(hash, &dest, true)?;
+        }
+        if let Some(dep_info_hash) = &entry.dep_info {
+            // Fingerprint files are rewritten in place by later builds, so
+            // they must never share an inode with the stored object.
+            self.materialize_object(dep_info_hash, dep_info_dest, false)?;
+        }
+        if let Some(output_cache_hash) = &entry.output_cache {
+            self.materialize_object(output_cache_hash, output_cache_dest, false)?;
+        }
+        Ok(())
+    }
+
+    /// Materializes the object with the given hash at `dest` via a staged
+    /// reflink (preferred), hardlink (when allowed), or copy fallback,
+    /// preserving permissions and timestamps from the object.
+    fn materialize_object(&self, hash: &str, dest: &Path, allow_hardlink: bool) -> CargoResult<()> {
+        let storage_path = self.layout.object(hash);
+        let metadata = storage_path.metadata()?;
+        if let Some(parent) = dest.parent() {
+            create_dir_all(parent)?;
+        }
+        let staging_dir = tempfile::Builder::new()
+            .prefix(".object")
+            .tempdir_in(dest.parent().unwrap())?;
+        let staged = staging_dir.path().join("artifact");
+        let materialized =
+            if !self.force_hardlink && reflink_copy::reflink(&storage_path, &staged).is_ok() {
+                true
+            } else if allow_hardlink && std::fs::hard_link(&storage_path, &staged).is_ok() {
+                true
+            } else {
+                std::fs::copy(&storage_path, &staged).is_ok()
+            };
+        if !materialized {
+            bail!("failed to materialize object {hash} to {}", dest.display());
+        }
+        std::fs::set_permissions(&staged, metadata.permissions())?;
+        let times = std::fs::FileTimes::new()
+            .set_accessed(metadata.accessed()?)
+            .set_modified(metadata.modified()?);
+        std::fs::set_times(&staged, times)?;
+        #[cfg(target_os = "linux")]
+        ensure_no_writers(&staged)?;
+        std::fs::rename(&staged, dest)?;
+        Ok(())
     }
 
     pub fn save_build_outputs(&self, hashes: &BTreeSet<String>) -> CargoResult<()> {
@@ -116,14 +271,31 @@ impl SharedStorage {
         let hash = hash(path)?;
         let storage_path = self.layout.object(&hash.to_hex());
 
-        if !self.insert(path, &storage_path)? {
+        if !self.insert(path, &storage_path, true)? {
             self.dedup(path, &storage_path)?;
         }
 
         Ok(hash)
     }
 
-    fn insert(&self, path: &Path, storage_path: &Path) -> CargoResult<bool> {
+    /// Inserts a file into object storage without deduplicating the local
+    /// file in place. Used for fingerprint-directory files (translated
+    /// dep-info, cached compiler output), which later builds rewrite in
+    /// place: the local file must never share an inode with the stored
+    /// object, so the reflink fallback is a copy rather than a hardlink.
+    fn insert_extra_file(&self, path: &Path) -> CargoResult<Hash> {
+        let hash = hash(path)?;
+        let storage_path = self.layout.object(&hash.to_hex());
+        self.insert(path, &storage_path, false)?;
+        Ok(hash)
+    }
+
+    fn insert(
+        &self,
+        path: &Path,
+        storage_path: &Path,
+        hardlink_fallback: bool,
+    ) -> CargoResult<bool> {
         if storage_path.try_exists()? {
             return Ok(false);
         }
@@ -140,8 +312,13 @@ impl SharedStorage {
         // that would overwrite the existing file if there was another process inserted before us.
         let staging_dir = tempfile::tempdir_in(&self.layout.staging)?;
         let staged = staging_dir.path().join("artifact");
-        if self.force_hardlink || reflink_copy::reflink(path, &staged).is_err() {
+        if !self.force_hardlink && reflink_copy::reflink(path, &staged).is_ok() {
+            // Reflinked: the staged file shares extents copy-on-write, so
+            // publishing it as the object is safe.
+        } else if hardlink_fallback {
             std::fs::hard_link(path, &staged)?;
+        } else {
+            std::fs::copy(path, &staged)?;
         }
         #[cfg(target_os = "linux")]
         ensure_no_writers(&staged)?;
@@ -264,4 +441,27 @@ pub struct UnitOutputEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildManifest {
     pub unit_outputs: BTreeSet<String>,
+}
+
+/// Result of inserting a unit's outputs into shared object storage.
+#[derive(Debug, Clone)]
+pub struct InsertedUnitOutput {
+    /// Hash of the [`UnitOutputEntry`] object describing `out/` files.
+    pub unit_output: String,
+    /// Hash of the translated dep-info object, if one was stored.
+    pub dep_info: Option<String>,
+    /// Hash of the cached compiler output object, if one was stored.
+    pub output_cache: Option<String>,
+}
+
+/// A CAS index entry mapping a deterministic input key to stored outputs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasIndexEntry {
+    /// Hash of the [`UnitOutputEntry`] object describing `out/` files.
+    pub unit_output: String,
+    /// Hash of the translated dep-info object.
+    pub dep_info: Option<String>,
+    /// Hash of the cached compiler output object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cache: Option<String>,
 }

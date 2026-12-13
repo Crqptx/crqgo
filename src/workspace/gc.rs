@@ -19,6 +19,7 @@
 //! module documentation for an in-depth explanation of how global cache
 //! tracking works.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, format_err};
@@ -36,6 +37,15 @@ const DEFAULT_MAX_AGE_EXTRACTED: &str = "1 month";
 /// Default max ago to auto-clean cache data, which must be downloaded to
 /// recover.
 const DEFAULT_MAX_AGE_DOWNLOADED: &str = "3 months";
+/// Default max age to auto-clean shared object storage. Objects are
+/// content-addressed build artifacts that can always be reproduced by
+/// recompiling, so they are collected more aggressively than downloaded
+/// cache data.
+const DEFAULT_MAX_AGE_SHARED_STORAGE: &str = "30 days";
+/// Default max age to auto-clean orphaned unit directories in the build
+/// directory. Orphaned directories can be reproduced by recompiling, and
+/// their fingerprints record when they were last used.
+const DEFAULT_MAX_AGE_BUILD_DIR: &str = "14 days";
 /// How often auto-gc will run by default unless overridden in the config.
 const DEFAULT_AUTO_FREQUENCY: &str = "1 day";
 
@@ -51,7 +61,7 @@ const DEFAULT_AUTO_FREQUENCY: &str = "1 day";
 ///
 /// It should be cheap to call this multiple times (subsequent calls are
 /// ignored), but try not to abuse that.
-pub fn auto_gc(gctx: &GlobalContext) {
+pub fn auto_gc(gctx: &GlobalContext, build_dir: Option<PathBuf>) {
     if !gctx.network_allowed() {
         // As a conservative choice, auto-gc is disabled when offline. If the
         // user is indefinitely offline, we don't want to delete things they
@@ -60,7 +70,7 @@ pub fn auto_gc(gctx: &GlobalContext) {
         return;
     }
 
-    if let Err(e) = auto_gc_inner(gctx) {
+    if let Err(e) = auto_gc_inner(gctx, build_dir) {
         if global_cache_tracker::is_silent_error(&e) && !gctx.extra_verbose() {
             tracing::warn!(target: "gc", "failed to auto-clean cache data: {e:?}");
         } else {
@@ -73,7 +83,7 @@ pub fn auto_gc(gctx: &GlobalContext) {
     }
 }
 
-fn auto_gc_inner(gctx: &GlobalContext) -> CargoResult<()> {
+fn auto_gc_inner(gctx: &GlobalContext, build_dir: Option<PathBuf>) -> CargoResult<()> {
     let _lock = match gctx.try_acquire_package_cache_lock(CacheLockMode::MutateExclusive)? {
         Some(lock) => lock,
         None => {
@@ -85,7 +95,7 @@ fn auto_gc_inner(gctx: &GlobalContext) -> CargoResult<()> {
     let deferred = gctx.deferred_global_last_use()?;
     debug_assert!(deferred.is_empty());
     let mut global_cache_tracker = gctx.global_cache_tracker()?;
-    let mut gc = Gc::new(gctx, &mut global_cache_tracker)?;
+    let mut gc = Gc::new(gctx, &mut global_cache_tracker, build_dir)?;
     let mut clean_ctx = CleanContext::new(gctx);
     gc.auto(&mut clean_ctx)?;
     Ok(())
@@ -114,6 +124,8 @@ pub struct GcOpts {
     pub max_download_size: Option<u64>,
 
     pub max_shared_storage_age: Option<Duration>,
+    /// The `--max-build-dir-age` CLI option.
+    pub max_build_dir_age: Option<Duration>,
 }
 
 impl GcOpts {
@@ -141,6 +153,11 @@ impl GcOpts {
     /// Returns whether any shared storage cleaning options are set.
     pub fn is_shared_storage_opt_set(&self) -> bool {
         self.max_shared_storage_age.is_some()
+    }
+
+    /// Returns whether any build-dir cleaning options are set.
+    pub fn is_build_dir_opt_set(&self) -> bool {
+        self.max_build_dir_age.is_some()
     }
 
     /// Updates the `GcOpts` to incorporate the specified max download age.
@@ -230,6 +247,26 @@ impl GcOpts {
                 unstable_allowed
             ),
         )?;
+        self.max_shared_storage_age = newer_time_span_for_config(
+            self.max_shared_storage_age,
+            "gc.auto.max-shared-storage-age",
+            config_default!(
+                config,
+                max_shared_storage_age,
+                DEFAULT_MAX_AGE_SHARED_STORAGE,
+                unstable_allowed
+            ),
+        )?;
+        self.max_build_dir_age = newer_time_span_for_config(
+            self.max_build_dir_age,
+            "gc.auto.max-build-dir-age",
+            config_default!(
+                config,
+                max_build_dir_age,
+                DEFAULT_MAX_AGE_BUILD_DIR,
+                unstable_allowed
+            ),
+        )?;
         Ok(())
     }
 }
@@ -240,6 +277,11 @@ impl GcOpts {
 pub struct Gc<'a, 'gctx> {
     gctx: &'gctx GlobalContext,
     global_cache_tracker: &'a mut GlobalCacheTracker,
+    /// The active workspace's build directory, swept for orphaned unit
+    /// directories when `max_build_dir_age` is set. `None` when no
+    /// workspace is available (e.g. manual `cargo clean gc` outside a
+    /// project).
+    build_dir: Option<PathBuf>,
     /// A lock on the package cache.
     ///
     /// This is important to be held, since we don't want multiple cargos to
@@ -253,11 +295,13 @@ impl<'a, 'gctx> Gc<'a, 'gctx> {
     pub fn new(
         gctx: &'gctx GlobalContext,
         global_cache_tracker: &'a mut GlobalCacheTracker,
+        build_dir: Option<PathBuf>,
     ) -> CargoResult<Gc<'a, 'gctx>> {
         let lock = gctx.acquire_package_cache_lock(CacheLockMode::MutateExclusive)?;
         Ok(Gc {
             gctx,
             global_cache_tracker,
+            build_dir,
             lock,
         })
     }
@@ -290,7 +334,17 @@ impl<'a, 'gctx> Gc<'a, 'gctx> {
     /// Performs garbage collection based on the given options.
     pub fn gc(&mut self, clean_ctx: &mut CleanContext<'gctx>, gc_opts: &GcOpts) -> CargoResult<()> {
         self.global_cache_tracker.clean(clean_ctx, gc_opts)?;
-        // In the future, other gc operations go here, such as target cleaning.
+        if let Some(max_age) = gc_opts.max_build_dir_age
+            && let Some(build_dir) = &self.build_dir
+        {
+            let mut delete_paths = Vec::new();
+            GlobalCacheTracker::get_build_dir_items_to_clean(
+                build_dir,
+                max_age,
+                &mut delete_paths,
+            )?;
+            clean_ctx.remove_paths(&delete_paths)?;
+        }
         Ok(())
     }
 }

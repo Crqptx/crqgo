@@ -17,6 +17,71 @@ Cargo downloads your Rust project’s dependencies and compiles your project.
 > its APIs.
 
 
+## crqgo (Crqptx fork)
+
+This repository is `crqgo`, a fork of Cargo by Justin (@Crqptx) focused on
+build speed, smarter rebuilds, and minimal disk footprint. `crqgo --version`
+reports `cargo 1.102.0 (...) (crqgo by Crqptx)` — the leading `cargo <semver>`
+token is unchanged for rustc/rustup compatibility.
+
+Core improvements over upstream Cargo:
+
+* **Cross-project content-addressed build cache (CAS restore).** Non-local
+  units are stored in a shared content-addressed storage under
+  `~/.cargo/storage/v1` (blake3 objects, reflink/hardlink dedup). A
+  deterministic input key (rustc version, package + checksum, features,
+  profile, mode, canonicalized flags, recursive dep keys) indexes each
+  unit's outputs plus its translated dep-info and cached diagnostics, so a
+  second workspace sharing `CARGO_HOME` can restore registry dependencies
+  **without invoking rustc** — as long as `trim-paths` covers dependencies
+  (see below); otherwise hits are restricted to the same workspace.
+  Deduplication runs as post-finish work so it never blocks dependents.
+* **`.rmeta` early cutoff.** Downstream fingerprints hash a dependency's
+  masked `.rmeta` API hash instead of its full rebuild fingerprint. Private
+  edits in an upstream crate therefore leave downstream libraries fresh.
+  Linking units (binaries, tests, dylibs, proc-macros) never cut off, so
+  final binaries always relink with current dep objects. Eligibility is
+  decided by a fixpoint over the unit graph, and the final comparison
+  happens at a runtime gate once deps have finished.
+* **Critical-path scheduling.** The job queue prioritizes units by
+  critical-path weight (longest weighted dependent chain) with
+  differentiated costs (build scripts and proc-macros highest).
+* **Ephemeral builds.** `--ephemeral` / `build.ephemeral` builds in a
+  unique per-invocation directory under `~/.cargo/tmp` that is deleted on
+  exit; only final artifacts remain in `target/`.
+* **Thin-target pruning.** `--thin` / `build.thin` (default `true`) prunes
+  intermediate `.d` files (and un-uplifted auxiliary files of root units)
+  after linking and dedup; freshness tracking is unaffected.
+* **Default-on engine upgrades.** Fine-grain per-unit locking,
+  checksum-based freshness (`build.fingerprint = "content"`, nightly
+  rustc only), shared object storage, and fingerprint-touch on use are all
+  enabled by default on every channel. Opt out per-feature with
+  `-Z<flag>=no` or `<flag> = false` in the `[unstable]` table.
+* **Automatic GC.** Daily auto-GC now also bounds shared storage
+  (30-day default) and sweeps orphaned unit directories in the active
+  build directory (14-day default, based on fingerprint last-use times).
+
+New configuration:
+
+```toml
+# ~/.cargo/config.toml
+[build]
+ephemeral = false            # default false; --ephemeral enables per-invocation
+thin = true                  # default true
+fingerprint = "content"      # optional; needs a nightly rustc for checksums
+
+[profile.dev]
+trim-paths = "object"        # recommended: enables cross-workspace CAS hits
+
+[cache.global-clean]
+max-shared-storage-age = "30 days"
+max-build-dir-age = "14 days"
+```
+
+See [BENCHMARKS.md](BENCHMARKS.md) for side-by-side measurements against
+upstream Cargo (clean build, CAS restore, ephemeral footprint, and
+private-edit incremental check).
+
 ## Compiling from Source
 
 ### Requirements

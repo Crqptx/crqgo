@@ -1440,6 +1440,22 @@ impl BuildScriptOutputs {
     pub fn iter(&self) -> impl Iterator<Item = (&UnitHash, &BuildOutput)> {
         self.outputs.iter()
     }
+
+    /// Clones the entries for the given hashes into a new map.
+    ///
+    /// Callers that need to format arguments from build script outputs
+    /// (sorting `-L` paths, building `-l`/`-C link-arg=` strings) snapshot
+    /// the relevant entries under the lock and then drop the lock, so the
+    /// formatting work does not serialize concurrent rustc job starts.
+    pub fn snapshot(&self, hashes: impl IntoIterator<Item = UnitHash>) -> BuildScriptOutputs {
+        let mut snapshot = BuildScriptOutputs::default();
+        for hash in hashes {
+            if let Some(output) = self.outputs.get(&hash) {
+                snapshot.outputs.insert(hash, output.clone());
+            }
+        }
+        snapshot
+    }
 }
 
 /// Files with information about a running build script.

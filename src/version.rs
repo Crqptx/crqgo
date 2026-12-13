@@ -87,7 +87,12 @@ pub fn version() -> VersionInfo {
         commit_hash,
         commit_date: option_env_str!("CARGO_COMMIT_DATE").unwrap(),
     });
-    let description = option_env_str!("CFG_VER_DESCRIPTION");
+    // `crqgo` fork branding: identify fork builds in version output while
+    // keeping the leading `cargo <semver>` token intact for rustc/rustup
+    // and other tooling that parses it. Bootstrap builds that set
+    // `CFG_VER_DESCRIPTION` keep their vendor description instead.
+    let description =
+        option_env_str!("CFG_VER_DESCRIPTION").or_else(|| Some("crqgo by Crqptx".to_string()));
 
     VersionInfo {
         version,

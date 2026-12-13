@@ -148,6 +148,7 @@ use crate::util::CargoResult;
 use crate::util::diagnostic_server::{self, DiagnosticPrinter};
 use crate::util::errors::AlreadyPrintedError;
 use crate::util::interning::InternedString;
+use crate::util::log_message::LogMessage;
 use crate::util::machine_message::{self, Message as _};
 use crate::util::{self, internal};
 use crate::util::{DependencyQueue, GlobalContext, Progress, ProgressStyle, Queue};
@@ -215,6 +216,16 @@ struct DrainState<'gctx> {
     per_package_future_incompat_reports: Vec<FutureIncompatReportPackage>,
 
     object_storage_outputs: BTreeSet<String>,
+
+    /// Jobs whose main work has finished (and unblocked their dependents)
+    /// but whose post-finish work is still running. The drain loop does not
+    /// exit while this is non-empty, so post-finish work (such as
+    /// shared-storage deduplication) completes before the build manifest
+    /// is saved.
+    pending_post_finish: HashSet<JobId>,
+
+    /// Number of units restored from the shared CAS during this build.
+    cache_restored: usize,
 }
 
 /// Count of warnings, used to print a summary after the job succeeds
@@ -398,6 +409,49 @@ enum Message {
     PeakMemory(JobId, u64),
     UnusedExterns(JobId, std::collections::BTreeSet<InternedString>),
     ObjectStorageOutput(String),
+    /// A unit was restored from the shared CAS instead of running rustc.
+    UnitCacheHit(JobId, String),
+    /// A job is about to run post-finish work after its `Finish(All)`
+    /// message. Sent before `Finish(All)` so the coordinator never observes
+    /// an empty active set while post-finish work is still outstanding.
+    PostFinishPending(JobId),
+    /// A job's post-finish work has completed.
+    PostFinishDone(JobId),
+}
+
+/// Rough relative cost of building a unit, used as the base weight for
+/// critical-path scheduling in [`DependencyQueue`]. Units that block many
+/// dependents (build script runs, proc-macros, libraries) are weighted
+/// highest so they start as early as possible; leaf work (bins, checks,
+/// doctests) is weighted lowest. Historical durations from previous builds
+/// could refine this later.
+fn unit_cost(unit: &Unit) -> usize {
+    if unit.mode.is_run_custom_build() {
+        // Build script executions are barriers for every unit in the
+        // package (and, via `links`, for dependents).
+        return 1000;
+    }
+    if unit.target.is_custom_build() {
+        return 800;
+    }
+    if unit.target.proc_macro() {
+        return 900;
+    }
+    match unit.mode {
+        CompileMode::Build => {
+            if unit.target.is_lib() {
+                300
+            } else {
+                150
+            }
+        }
+        CompileMode::Check { .. } => 100,
+        CompileMode::Test => 200,
+        CompileMode::Doc { .. } => 400,
+        CompileMode::Docscrape => 250,
+        CompileMode::Doctest => 50,
+        CompileMode::RunCustomBuild => 1000,
+    }
 }
 
 impl<'gctx> JobQueue<'gctx> {
@@ -440,6 +494,17 @@ impl<'gctx> JobQueue<'gctx> {
             })
             .collect::<HashMap<_, _>>();
 
+        // Early-cutoff gate jobs must wait for their dependencies' *full*
+        // completion, not just their `.rmeta`: the gate compares the dep's
+        // newly computed API hash, which is only final once the dep's
+        // rustc invocation has finished (and its post-exec API hash
+        // computation, which uses the fresh dep-info, has run).
+        if job.has_early_cutoff() {
+            for artifact in queue_deps.values_mut() {
+                *artifact = Artifact::All;
+            }
+        }
+
         // This is somewhat tricky, but we may need to synthesize some
         // dependencies for this target if it requires full upstream
         // compilations to have completed. Because of pipelining, some
@@ -479,11 +544,8 @@ impl<'gctx> JobQueue<'gctx> {
             }
         }
 
-        // For now we use a fixed placeholder value for the cost of each unit, but
-        // in the future this could be used to allow users to provide hints about
-        // relative expected costs of units, or this could be automatically set in
-        // a smarter way using timing data from a previous compilation.
-        self.queue.queue(unit.clone(), job, queue_deps, 100);
+        self.queue
+            .queue(unit.clone(), job, queue_deps, unit_cost(unit));
         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;
         Ok(())
     }
@@ -532,6 +594,8 @@ impl<'gctx> JobQueue<'gctx> {
             finished: 0,
             per_package_future_incompat_reports: Vec::new(),
             object_storage_outputs: build_runner.object_storage_outputs.clone(),
+            pending_post_finish: HashSet::default(),
+            cache_restored: 0,
         };
 
         // Create a helper thread for acquiring jobserver tokens
@@ -777,6 +841,20 @@ impl<'gctx> DrainState<'gctx> {
             Message::ObjectStorageOutput(hash) => {
                 self.object_storage_outputs.insert(hash);
             }
+            Message::UnitCacheHit(id, key) => {
+                self.cache_restored += 1;
+                if let Some(logger) = build_runner.bcx.logger {
+                    let unit = &self.active[&id];
+                    let index = build_runner.bcx.unit_to_index[unit];
+                    logger.log(LogMessage::UnitCacheHit { index, key });
+                }
+            }
+            Message::PostFinishPending(id) => {
+                self.pending_post_finish.insert(id);
+            }
+            Message::PostFinishDone(id) => {
+                self.pending_post_finish.remove(&id);
+            }
         }
 
         Ok(())
@@ -794,7 +872,7 @@ impl<'gctx> DrainState<'gctx> {
         if events.is_empty() {
             loop {
                 self.tick_progress();
-                self.tokens.truncate(self.active.len() - 1);
+                self.tokens.truncate(self.active.len().saturating_sub(1));
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
                         events.push(message);
@@ -844,8 +922,10 @@ impl<'gctx> DrainState<'gctx> {
             }
 
             // If after all that we're not actually running anything then we're
-            // done!
-            if self.active.is_empty() {
+            // done! Post-finish work (e.g. shared-storage deduplication) runs
+            // after `Finish(All)` unblocks dependents, so the loop must also
+            // wait for it to drain before the build manifest is saved.
+            if self.active.is_empty() && self.pending_post_finish.is_empty() {
                 break;
             }
 
@@ -903,6 +983,7 @@ impl<'gctx> DrainState<'gctx> {
         if errors.count == 0
             && self.queue.is_empty()
             && self.pending_queue.is_empty()
+            && self.pending_post_finish.is_empty()
             && let Some(storage) = build_runner.files().shared_storage()
         {
             if let Err(err) = storage.save_build_outputs(&self.object_storage_outputs) {
@@ -928,8 +1009,13 @@ impl<'gctx> DrainState<'gctx> {
             let profile_link = build_runner.bcx.gctx.shell().err_hyperlink(
                 "https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles",
             );
+            let cache_note = if self.cache_restored > 0 {
+                format!(" ({} restored from cache)", self.cache_restored)
+            } else {
+                String::new()
+            };
             let message = format!(
-                "{profile_link}`{profile_name}` profile [{opt_type}]{profile_link:#} target(s) in {time_elapsed}",
+                "{profile_link}`{profile_name}` profile [{opt_type}]{profile_link:#} target(s) in {time_elapsed}{cache_note}",
             );
             // It doesn't really matter if this fails.
             let _ = build_runner.bcx.gctx.shell().status("Finished", message);
@@ -1033,7 +1119,13 @@ impl<'gctx> DrainState<'gctx> {
         assert!(self.active.insert(id, unit.clone()).is_none());
 
         let messages = self.messages.clone();
-        let is_fresh = job.freshness().is_fresh();
+        // Jobs with post-finish work run on a spawned thread even when fresh,
+        // so that the coordinator is not blocked by post-finish work (such as
+        // shared-storage deduplication) running inline. Early-cutoff jobs
+        // also spawn a thread, because their gate may fall back to running
+        // rustc, which must not block the coordinator.
+        let is_fresh =
+            job.freshness().is_fresh() && !job.has_post_finish() && !job.has_early_cutoff();
         let rmeta_required = build_runner.rmeta_required(unit);
         let lock_manager = build_runner.lock_manager.clone();
         let warning_handling = build_runner.bcx.gctx.warning_handling().unwrap_or_default();

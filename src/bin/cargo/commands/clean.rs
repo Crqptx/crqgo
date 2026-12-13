@@ -141,6 +141,16 @@ pub fn cli() -> Command {
                     )
                     .value_name("DURATION")
                     .value_parser(parse_time_span),
+                )
+                .arg(
+                    opt(
+                        "max-build-dir-age",
+                        "Deletes orphaned build directories in the workspace \
+                        build directory that have not been used since the \
+                        given age (unstable)",
+                    )
+                    .value_name("DURATION")
+                    .value_parser(parse_time_span),
                 ),
         )
         .after_help(color_print::cstr!(
@@ -211,19 +221,28 @@ fn gc(gctx: &GlobalContext, args: &ArgMatches) -> CliResult {
         max_git_size: size_opt("max-git-size"),
         max_download_size: size_opt("max-download-size"),
         max_shared_storage_age: duration_opt("max-shared-storage-age"),
+        max_build_dir_age: duration_opt("max-build-dir-age"),
     };
     if let Some(age) = duration_opt("max-download-age") {
         gc_opts.set_max_download_age(age);
     }
     // If the user sets any options, then only perform the options requested.
     // If no options are set, do the default behavior.
-    if !gc_opts.is_download_cache_opt_set() && !gc_opts.is_shared_storage_opt_set() {
+    if !gc_opts.is_download_cache_opt_set()
+        && !gc_opts.is_shared_storage_opt_set()
+        && !gc_opts.is_build_dir_opt_set()
+    {
         gc_opts.update_for_auto_gc(gctx)?;
     }
 
+    // Best-effort: sweeping the workspace build directory needs a workspace,
+    // but manual gc must keep working outside a project.
+    let ws = args.workspace(gctx).ok();
+    let build_dir = ws.as_ref().map(|ws| ws.build_dir().into_path_unlocked());
+
     let _lock = gctx.acquire_package_cache_lock(CacheLockMode::MutateExclusive)?;
     let mut cache_track = GlobalCacheTracker::new(&gctx)?;
-    let mut gc = Gc::new(gctx, &mut cache_track)?;
+    let mut gc = Gc::new(gctx, &mut cache_track, build_dir)?;
     let mut clean_ctx = CleanContext::new(gctx);
     clean_ctx.dry_run = args.dry_run();
     gc.gc(&mut clean_ctx, &gc_opts)?;

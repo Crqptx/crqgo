@@ -84,7 +84,7 @@ pub fn fetch<'a>(
     }
 
     packages.get_many(to_download)?;
-    crate::workspace::gc::auto_gc(gctx);
+    crate::workspace::gc::auto_gc(gctx, Some(ws.build_dir().into_path_unlocked()));
 
     if ws.gctx().warning_handling()? == WarningHandling::Deny
         && parse_pass_output.lint_warning_count > 0

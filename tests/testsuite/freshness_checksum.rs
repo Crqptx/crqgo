@@ -34,12 +34,16 @@ See https://doc.rust-lang.org/book/appendix-07-nightly-rust.html for more inform
 }
 
 #[cargo_test]
-fn warn_on_missing_feature() {
+fn warn_on_non_nightly_rustc() {
     let p = project().file("src/main.rs", "fn main() {}").build();
+    // Checksum freshness is enabled by default in crqgo, but content-based
+    // freshness requires rustc to emit per-file checksums, which is a
+    // nightly-only rustc flag. The test harness runs a stable-channel Cargo
+    // here, so this falls back to mtime with a warning.
     p.cargo("check")
         .env("CARGO_BUILD_FINGERPRINT", "content")
         .with_stderr_data(str![[r#"
-[WARNING] ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`
+[WARNING] ignoring `build.fingerprint = "content"` because checksum-based freshness requires a nightly rustc
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
@@ -48,6 +52,22 @@ fn warn_on_missing_feature() {
     p.cargo("check")
         .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn warn_on_explicit_opt_out() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    p.cargo("check")
+        .env("CARGO_BUILD_FINGERPRINT", "content")
+        .arg("-Zchecksum-freshness=no")
+        .masquerade_as_nightly_cargo(&["checksum-freshness"])
+        .with_stderr_data(str![[r#"
+[WARNING] ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])

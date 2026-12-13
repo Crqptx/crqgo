@@ -3,14 +3,28 @@
 use std::fmt;
 use std::mem;
 
+use std::sync::Arc;
+
 use super::JobState;
-use crate::compiler::fingerprint::DirtyReason;
+use crate::compiler::fingerprint::{DirtyReason, Fingerprint};
 use crate::util::CargoResult;
 
 /// Represents a unit of [`Work`] with a [`Freshness`] for caller
 /// to determine whether to re-execute or not.
 pub struct Job {
     work: Work,
+    /// Work to run *after* this job's completion has been signalled to the
+    /// job queue (after `Message::Finish` for `Artifact::All`), so that
+    /// dependents are unblocked immediately. Used for best-effort
+    /// bookkeeping that must not delay dependents, such as shared-storage
+    /// deduplication. Errors from post-finish work are logged, not fatal.
+    post_finish: Option<Work>,
+    /// Early-cutoff gate state: `(dep fingerprint, recorded API hash)` per
+    /// dependency. When present, the job's work first checks at runtime
+    /// whether every dep's `.rmeta` API hash is unchanged; if so it takes
+    /// the fresh (replay) path, otherwise it compiles. See
+    /// `fingerprint::prepare_target`.
+    early_cutoff: Option<Vec<(Arc<Fingerprint>, u64)>>,
     fresh: Freshness,
 }
 
@@ -55,6 +69,8 @@ impl Job {
     pub fn new_fresh() -> Job {
         Job {
             work: Work::noop(),
+            post_finish: None,
+            early_cutoff: None,
             fresh: Freshness::Fresh,
         }
     }
@@ -63,14 +79,39 @@ impl Job {
     pub fn new_dirty(work: Work, dirty_reason: DirtyReason) -> Job {
         Job {
             work,
+            post_finish: None,
+            early_cutoff: None,
             fresh: Freshness::Dirty(dirty_reason),
         }
     }
 
-    /// Consumes this job by running it, returning the result of the
-    /// computation.
-    pub fn run(self, state: &JobState<'_, '_>) -> CargoResult<()> {
-        self.work.call(state)
+    /// Consumes this job by running its main work, returning the result of
+    /// the computation along with any post-finish work that has not run yet.
+    pub fn run_main(self, state: &JobState<'_, '_>) -> (CargoResult<()>, Option<Work>) {
+        let Job {
+            work, post_finish, ..
+        } = self;
+        (work.call(state), post_finish)
+    }
+
+    /// Whether this job has work to run after its completion is signalled.
+    pub fn has_post_finish(&self) -> bool {
+        self.post_finish.is_some()
+    }
+
+    /// Attaches early-cutoff gate state to this job.
+    pub fn set_early_cutoff(&mut self, deps: Vec<(Arc<Fingerprint>, u64)>) {
+        self.early_cutoff = Some(deps);
+    }
+
+    /// Whether this job carries early-cutoff gate state.
+    pub fn has_early_cutoff(&self) -> bool {
+        self.early_cutoff.is_some()
+    }
+
+    /// The early-cutoff gate state, if any.
+    pub fn early_cutoff_deps(&self) -> Option<&Vec<(Arc<Fingerprint>, u64)>> {
+        self.early_cutoff.as_ref()
     }
 
     /// Returns whether this job was fresh/dirty, where "fresh" means we're
@@ -90,6 +131,16 @@ impl Job {
     pub fn after(&mut self, next: Work) {
         let prev = mem::replace(&mut self.work, Work::noop());
         self.work = prev.then(next);
+    }
+
+    /// Schedules the given work to run after this job's completion has been
+    /// signalled to the job queue, so dependents are unblocked without
+    /// waiting for it. Multiple post-finish works run in the order added.
+    pub fn after_finish(&mut self, next: Work) {
+        self.post_finish = Some(match self.post_finish.take() {
+            Some(prev) => prev.then(next),
+            None => next,
+        });
     }
 }
 

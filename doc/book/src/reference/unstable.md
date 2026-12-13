@@ -228,6 +228,10 @@ To make this more practical setting the `unstable.mtime_on_use` flag in `.cargo/
 or the corresponding ENV variable will apply the `-Z mtime-on-use` to all
 invocations of nightly cargo. (the config flag is ignored by stable)
 
+> **crqgo:** Updating fingerprint mtimes on use is always enabled on all
+> channels (it feeds crqgo's build-directory GC), so `-Zmtime-on-use` is
+> accepted but no longer required.
+
 ## avoid-dev-deps
 * Original Issue: [#4988](https://github.com/rust-lang/cargo/issues/4988)
 * Tracking Issue: [#5133](https://github.com/rust-lang/cargo/issues/5133)
@@ -681,6 +685,13 @@ checksum-freshness = true
 [build]
 fingerprint = "content"
 ```
+
+> **crqgo:** Checksum freshness is enabled by default on all channels, so
+> `build.fingerprint = "content"` works with no `-Z` flag (it still requires
+> a nightly rustc to emit per-file checksums; on stable rustc crqgo falls
+> back to mtime with a warning). Opt out with
+> `-Zchecksum-freshness=no` or `checksum-freshness = false` in the
+> `[unstable]` table.
 
 ### `build.fingerprint`
 
@@ -1760,6 +1771,10 @@ panic = "immediate-abort"
 
 Use fine grain locking instead of locking the entire build cache.
 
+> **crqgo:** Fine-grain locking is enabled by default on all channels.
+> Opt out with `-Zfine-grain-locking=no` or
+> `fine-grain-locking = false` in the `[unstable]` table.
+
 ## Path Bases
 
 * Tracking Issue: [#14355](https://github.com/rust-lang/cargo/issues/14355)
@@ -2077,6 +2092,13 @@ option:
 [unstable]
 shared-object-storage = true
 ```
+
+> **crqgo:** Shared object storage — including input-keyed CAS restore of
+> whole units across workspaces — is enabled by default on all channels.
+> Opt out with `-Zshared-object-storage=no` or
+> `shared-object-storage = false` in the `[unstable]` table. If
+> `CARGO_HOME` and the build directory are on different filesystems,
+> crqgo prints a warning and disables deduplication for that build.
 
 Note that some configuration options can improve or degrade the storage reduction rate.
 A notable example of this [`profile.trim-paths`](profiles.md#trim-paths) which helps by reducing the number of absolute paths in compiler outputs making more deduplication possible.

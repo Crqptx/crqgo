@@ -203,7 +203,7 @@ fn compile_ws<'a>(
         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
         return Compilation::new(&bcx);
     }
-    crate::workspace::gc::auto_gc(bcx.gctx);
+    crate::workspace::gc::auto_gc(bcx.gctx, Some(bcx.ws.build_dir().into_path_unlocked()));
     let build_runner = BuildRunner::new(&bcx)?;
     if options.build_config.dry_run {
         build_runner.dry_run()

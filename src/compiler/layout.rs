@@ -173,7 +173,8 @@ impl Layout {
         let build_dir_lock = if is_on_nfs_mount(build_root.as_path_unlocked()) {
             None
         } else {
-            if ws.gctx().cli_unstable().fine_grain_locking && !must_take_build_dir_lock_exclusively
+            if ws.gctx().cli_unstable().fine_grain_locking_enabled()
+                && !must_take_build_dir_lock_exclusively
             {
                 Some(build_dest.open_ro_shared_create(
                     ".cargo-build-lock",
@@ -377,6 +378,10 @@ pub struct SharedStorageLayout {
     pub build_index: PathBuf,
     /// Staging area for files being inserted into `objects`.
     pub staging: PathBuf,
+    /// Input-keyed CAS index entries, partitioned by `key[..2]/key[2..]`.
+    /// Each entry maps a deterministic input key to the object hashes needed
+    /// to restore a unit without running rustc.
+    pub index: PathBuf,
 }
 
 impl SharedStorageLayout {
@@ -385,6 +390,7 @@ impl SharedStorageLayout {
             objects: root.join("objects"),
             build_index: root.join("build-index"),
             staging: root.join(".staging"),
+            index: root.join("index"),
         }
     }
 
@@ -396,5 +402,11 @@ impl SharedStorageLayout {
     /// Returns the path of the last-used timestamp for the build manifest with the given hash.
     pub fn build_index_entry(&self, hash: &str) -> PathBuf {
         self.build_index.join(&hash[..2]).join(&hash[2..])
+    }
+
+    /// Returns the path of the CAS index entry for the given input key.
+    pub fn index_entry(&self, key: &str) -> PathBuf {
+        debug_assert_eq!(key.len(), 64);
+        self.index.join(&key[..2]).join(&key[2..])
     }
 }

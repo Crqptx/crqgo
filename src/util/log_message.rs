@@ -149,6 +149,14 @@ pub enum LogMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unblocked: Vec<UnitIndex>,
     },
+    /// Emitted when a unit's outputs are restored from the shared CAS
+    /// instead of running rustc.
+    UnitCacheHit {
+        /// Unit index from the associated unit-registered event.
+        index: UnitIndex,
+        /// Deterministic CAS input key the unit was restored by.
+        key: String,
+    },
     /// Emitted when rebuild fingerprint information is determined for a unit.
     UnitFingerprint {
         /// Unit index from the associated unit-registered event.

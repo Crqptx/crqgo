@@ -44,6 +44,8 @@ pub fn cli() -> Command {
         .arg_ignore_rust_version()
         .arg_unit_graph()
         .arg_timings()
+        .arg_ephemeral()
+        .arg_thin()
         .after_help(color_print::cstr!(
             "Run `<bright-cyan,bold>cargo help run</>` for more detailed information.\n\
              To pass `--help` to the specified binary, use `<bright-cyan,bold>-- --help</>`.\n",

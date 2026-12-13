@@ -140,6 +140,9 @@ pub struct CompilationFiles<'a, 'gctx> {
     ws: &'a Workspace<'gctx>,
     /// Metadata hash to use for each unit.
     metas: HashMap<Unit, Metadata>,
+    /// Deterministic CAS input key for each unit, computed only when
+    /// shared object storage is initialized.
+    cas_keys: HashMap<Unit, String>,
     /// For each Unit, a list all files produced.
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
     /// The shared object storage
@@ -190,13 +193,35 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             .gctx
             .shared_storage_dir()
             .and_then(|shared| {
-                SharedStorage::new(shared, build_runner.bcx.ws.build_dir().as_path_unlocked())
-                    .inspect_err(|err| {
-                        warn!(?err, "Could not initialize object storage, disabling")
-                    })
-                    .ok()
-            })
-            .map(Arc::new);
+                match SharedStorage::new(shared, build_runner.bcx.ws.build_dir().as_path_unlocked())
+                {
+                    Ok(storage) => Some(Arc::new(storage)),
+                    Err(err) => {
+                        if err.to_string().contains("different file systems") {
+                            // Shared storage is enabled by default, so tell the
+                            // user clearly why deduplication is off instead of
+                            // silently disabling it.
+                            let _ = build_runner.bcx.gctx.shell().warn(format!(
+                                "shared object storage is disabled because CARGO_HOME \
+                                 and the build directory are on different filesystems; \
+                                 build artifacts will not be deduplicated ({err})"
+                            ));
+                        } else {
+                            warn!(?err, "Could not initialize object storage, disabling");
+                        }
+                        None
+                    }
+                }
+            });
+        let cas_keys = if shared_storage.is_some() {
+            let mut cas_keys = HashMap::default();
+            for unit in &build_runner.bcx.roots {
+                cas_key_of(unit, build_runner, &mut cas_keys)?;
+            }
+            cas_keys
+        } else {
+            HashMap::default()
+        };
         Ok(CompilationFiles {
             host,
             target,
@@ -204,6 +229,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             roots: build_runner.bcx.roots.clone(),
             ws: build_runner.bcx.ws,
             metas,
+            cas_keys,
             outputs,
             shared_storage,
         })
@@ -224,6 +250,14 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// [`fingerprint`]: super::super::fingerprint#fingerprints-and-metadata
     pub fn metadata(&self, unit: &Unit) -> Metadata {
         self.metas[unit]
+    }
+
+    /// Gets the deterministic CAS input key for the given unit, if shared
+    /// object storage is initialized.
+    ///
+    /// See [`compute_cas_key`].
+    pub fn cas_key(&self, unit: &Unit) -> Option<String> {
+        self.cas_keys.get(unit).cloned()
     }
 
     /// Gets the short hash based only on the `PackageId`.
@@ -745,21 +779,11 @@ fn metadata_of<'a>(
     &metas[unit]
 }
 
-/// Computes the metadata hash for the given [`Unit`].
-fn compute_metadata(
-    unit: &Unit,
-    build_runner: &BuildRunner<'_, '_>,
-    metas: &mut HashMap<Unit, Metadata>,
-) -> Metadata {
+/// Builds the hasher state shared by `c_metadata`, `unit_id`, and the CAS
+/// input key: metadata version, features, profile, mode, LTO, compile
+/// kind, target name/kind, normalized rustc version, and related flags.
+fn shared_unit_hasher(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> StableHasher {
     let bcx = &build_runner.bcx;
-    let deps_metadata = build_runner
-        .unit_deps(unit)
-        .iter()
-        .map(|dep| *metadata_of(&dep.unit, build_runner, metas))
-        .collect::<Vec<_>>();
-    let c_extra_filename = use_extra_filename(bcx, unit);
-    let pkg_dir = use_pkg_dir(unit);
-
     let mut shared_hasher = StableHasher::new();
 
     METADATA_VERSION.hash(&mut shared_hasher);
@@ -836,6 +860,26 @@ fn compute_metadata(
         target_configs_are_different.hash(&mut shared_hasher);
     }
 
+    shared_hasher
+}
+
+/// Computes the metadata hash for the given [`Unit`].
+fn compute_metadata(
+    unit: &Unit,
+    build_runner: &BuildRunner<'_, '_>,
+    metas: &mut HashMap<Unit, Metadata>,
+) -> Metadata {
+    let bcx = &build_runner.bcx;
+    let deps_metadata = build_runner
+        .unit_deps(unit)
+        .iter()
+        .map(|dep| *metadata_of(&dep.unit, build_runner, metas))
+        .collect::<Vec<_>>();
+    let c_extra_filename = use_extra_filename(bcx, unit);
+    let pkg_dir = use_pkg_dir(unit);
+
+    let shared_hasher = shared_unit_hasher(unit, build_runner);
+
     let ws_root = if unit.is_std {
         // SourceId for stdlib crates is an absolute path inside the sysroot.
         // Pass the sysroot as workspace root so that we hash a relative path.
@@ -897,6 +941,123 @@ fn compute_metadata(
     }
 }
 
+/// Version of the CAS input key derivation. Bump when the components mixed
+/// into [`compute_cas_key`] change incompatibly.
+const CAS_KEY_VERSION: u64 = 2;
+
+/// Gets the CAS input key for the given [`Unit`], computing it recursively
+/// for dependencies when needed. Mirrors [`metadata_of`].
+fn cas_key_of<'a>(
+    unit: &Unit,
+    build_runner: &BuildRunner<'_, '_>,
+    cas_keys: &'a mut HashMap<Unit, String>,
+) -> CargoResult<&'a String> {
+    if !cas_keys.contains_key(unit) {
+        let key = compute_cas_key(unit, build_runner, cas_keys)?;
+        cas_keys.insert(unit.clone(), key);
+    }
+    Ok(&cas_keys[unit])
+}
+
+/// Computes the deterministic CAS input key for a unit: a 64-character hex
+/// blake3 hash over everything that determines the unit's outputs, so a
+/// unit compiled in another workspace can be restored without running
+/// rustc when the key matches.
+///
+/// Components: the shared metadata hasher state (normalized rustc version,
+/// enabled features, profile, mode, LTO, compile kind, target name/kind),
+/// package identity plus source checksum, whether metadata is embedded,
+/// canonicalized rustflags (skipped entirely when a
+/// `--remap-path-prefix` may be present, matching `Metadata::unit_id`),
+/// and the recursive CAS keys of dependencies (with their public-ness and
+/// extern names).
+///
+/// Path safety: when the unit's profile `trim-paths` covers dependencies
+/// (`object`/`all`), artifacts do not embed workspace paths, so the
+/// workspace root is omitted and the key matches across workspaces.
+/// Otherwise the workspace root is mixed in, restricting hits to the same
+/// workspace (e.g. a fresh build directory).
+fn compute_cas_key(
+    unit: &Unit,
+    build_runner: &BuildRunner<'_, '_>,
+    cas_keys: &mut HashMap<Unit, String>,
+) -> CargoResult<String> {
+    let bcx = &build_runner.bcx;
+
+    let mut dep_entries: Vec<(String, bool, String)> = build_runner
+        .unit_deps(unit)
+        .iter()
+        .map(|dep| -> CargoResult<(String, bool, String)> {
+            Ok((
+                cas_key_of(&dep.unit, build_runner, cas_keys)?.clone(),
+                dep.public,
+                dep.extern_crate_name.to_string(),
+            ))
+        })
+        .collect::<CargoResult<Vec<_>>>()?;
+    dep_entries.sort();
+
+    let mut hasher = shared_unit_hasher(unit, build_runner);
+
+    CAS_KEY_VERSION.hash(&mut hasher);
+
+    let trim_paths = match unit.profile.trim_paths {
+        TomlTrimPaths::None => false,
+        TomlTrimPaths::Object | TomlTrimPaths::All => true,
+    };
+    let ws_root = if unit.is_std {
+        &bcx.target_data.get_info(unit.kind).unwrap().sysroot
+    } else {
+        bcx.ws.root()
+    };
+    hash_metadata(ws_root, trim_paths, &mut hasher, unit);
+    if !trim_paths {
+        // Artifacts may embed absolute workspace paths; restrict cache
+        // hits to this workspace.
+        ws_root.hash(&mut hasher);
+    }
+
+    // Source checksum (from the registry/lockfile via the package summary).
+    unit.pkg.summary().checksum().hash(&mut hasher);
+
+    // Path packages have no checksum and their contents determine their
+    // dependents' outputs, so mix in the source fingerprint (newest mtime
+    // for path packages). Without this, editing a patched/path dependency
+    // would leave dependents' keys unchanged and yield stale restores.
+    if unit.pkg.package_id().source_id().is_path() {
+        let fp = crate::compiler::fingerprint::pkg_fingerprint(bcx, &unit.pkg)?;
+        fp.hash(&mut hasher);
+    }
+
+    bcx.target_data
+        .info(unit.kind)
+        .should_embed_metadata()
+        .hash(&mut hasher);
+
+    let default = Vec::new();
+    let extra_args = bcx.extra_args_for(unit).unwrap_or(&default);
+    if !has_remap_path_prefix(extra_args) {
+        extra_args.hash(&mut hasher);
+    }
+    if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+        if !has_remap_path_prefix(&unit.rustdocflags) {
+            unit.rustdocflags.hash(&mut hasher);
+        }
+    } else if !has_remap_path_prefix(&unit.rustflags) {
+        unit.rustflags.hash(&mut hasher);
+    }
+
+    for (dep_key, public, extern_name) in &dep_entries {
+        dep_key.hash(&mut hasher);
+        public.hash(&mut hasher);
+        extern_name.hash(&mut hasher);
+    }
+
+    let mut blake = blake3::Hasher::new();
+    blake.update(&Hasher::finish(&hasher).to_le_bytes());
+    Ok(blake.finalize().to_hex().to_string())
+}
+
 /// HACK: Detect the *potential* presence of `--remap-path-prefix`
 ///
 /// As CLI parsing is contextual and dependent on the CLI definition to understand the context, we
@@ -906,7 +1067,7 @@ fn compute_metadata(
 /// Instead, we use this to avoid hashing rustflags if it might be present to avoid the risk of taking
 /// a flag that is trying to make things reproducible and making things less reproducible by the
 /// `-Cextra-filename` showing up in the rlib, even with `split-debuginfo`.
-fn has_remap_path_prefix(args: &[String]) -> bool {
+pub fn has_remap_path_prefix(args: &[String]) -> bool {
     args.iter()
         .any(|s| s.starts_with("--remap-path-prefix=") || s == "--remap-path-prefix")
 }

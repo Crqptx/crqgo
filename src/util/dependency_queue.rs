@@ -98,52 +98,52 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
 
     /// All nodes have been added, calculate some internal metadata and prepare
     /// for `dequeue`.
+    ///
+    /// Each node's priority is its critical-path weight: its own cost plus
+    /// the largest weight among its direct dependents (recursively), i.e.
+    /// the weighted longest chain of dependents that cannot start until
+    /// this node finishes. Scheduling ready nodes by this weight starts
+    /// long-pole dependencies as early as possible.
     pub fn queue_finished(&mut self) {
-        let mut out = HashMap::default();
-        for key in self.dep_map.keys() {
-            depth(key, &self.reverse_dep_map, &mut out);
-        }
-        self.priority = out
-            .into_iter()
-            .map(|(n, set)| {
-                let total_cost =
-                    self.cost[&n] + set.iter().map(|key| self.cost[key]).sum::<usize>();
-                (n, total_cost)
-            })
-            .collect();
-
-        /// Creates a flattened reverse dependency list. For a given key, finds the
-        /// set of nodes which depend on it, including transitively. This is different
-        /// from `self.reverse_dep_map` because `self.reverse_dep_map` only maps one level
-        /// of reverse dependencies.
-        fn depth<'a, N: Hash + Eq + Clone, E: Hash + Eq + Clone>(
+        fn weight<N: Hash + Eq + Clone, E: Hash + Eq + Clone>(
             key: &N,
-            map: &HashMap<N, HashMap<E, HashSet<N>>>,
-            results: &'a mut HashMap<N, HashSet<N>>,
-        ) -> &'a HashSet<N> {
-            if results.contains_key(key) {
-                let depth = &results[key];
-                assert!(!depth.is_empty(), "cycle in DependencyQueue");
-                return depth;
+            reverse_dep_map: &HashMap<N, HashMap<E, HashSet<N>>>,
+            cost: &HashMap<N, usize>,
+            memo: &mut HashMap<N, usize>,
+            visiting: &mut HashSet<N>,
+        ) -> usize {
+            if let Some(w) = memo.get(key) {
+                return *w;
             }
-            results.insert(key.clone(), HashSet::default());
+            assert!(visiting.insert(key.clone()), "cycle in DependencyQueue");
 
-            let mut set = HashSet::default();
-            set.insert(key.clone());
-
-            for dep in map
+            let max_dependent = reverse_dep_map
                 .get(key)
                 .into_iter()
                 .flat_map(|it| it.values())
                 .flatten()
-            {
-                set.extend(depth(dep, map, results).iter().cloned())
-            }
+                .map(|dep| weight(dep, reverse_dep_map, cost, memo, visiting))
+                .max()
+                .unwrap_or(0);
 
-            let slot = results.get_mut(key).unwrap();
-            *slot = set;
-            &*slot
+            visiting.remove(key);
+            let w = cost[key] + max_dependent;
+            memo.insert(key.clone(), w);
+            w
         }
+
+        let mut memo = HashMap::default();
+        let mut visiting = HashSet::default();
+        for key in self.dep_map.keys() {
+            weight(
+                key,
+                &self.reverse_dep_map,
+                &self.cost,
+                &mut memo,
+                &mut visiting,
+            );
+        }
+        self.priority = memo;
     }
 
     /// Dequeues a package that is ready to be built.
@@ -213,19 +213,36 @@ mod test {
         q.queue(5, (), vec![(4, ()), (3, ())], 1);
         q.queue_finished();
 
-        assert_eq!(q.dequeue(), Some((1, (), 5)));
-        assert_eq!(q.dequeue(), Some((3, (), 4)));
+        assert_eq!(q.dequeue(), Some((1, (), 4)));
+        assert_eq!(q.dequeue(), Some((3, (), 3)));
         assert_eq!(q.dequeue(), None);
         q.finish(&3, &());
         assert_eq!(q.dequeue(), None);
         q.finish(&1, &());
-        assert_eq!(q.dequeue(), Some((2, (), 4)));
+        assert_eq!(q.dequeue(), Some((2, (), 3)));
         assert_eq!(q.dequeue(), None);
         q.finish(&2, &());
-        assert_eq!(q.dequeue(), Some((4, (), 3)));
+        assert_eq!(q.dequeue(), Some((4, (), 2)));
         assert_eq!(q.dequeue(), None);
         q.finish(&4, &());
-        assert_eq!(q.dequeue(), Some((5, (), 2)));
+        assert_eq!(q.dequeue(), Some((5, (), 1)));
+    }
+
+    #[test]
+    fn critical_path_weight_is_longest_chain_not_sum() {
+        let mut q = DependencyQueue::new();
+
+        q.queue(1, (), vec![], 1);
+        q.queue(2, (), vec![(1, ())], 100);
+        q.queue(3, (), vec![(1, ())], 1);
+        q.queue(4, (), vec![(2, ()), (3, ())], 1);
+        q.queue_finished();
+
+        // weight(4)=1, weight(3)=2, weight(2)=101, weight(1)=102 (max, not sum).
+        assert_eq!(q.dequeue(), Some((1, (), 102)));
+        q.finish(&1, &());
+        assert_eq!(q.dequeue(), Some((2, (), 101)));
+        assert_eq!(q.dequeue(), Some((3, (), 2)));
     }
 
     #[test]
@@ -238,16 +255,16 @@ mod test {
         q.queue(4, (), vec![(2, ()), (3, ())], 1);
         q.queue_finished();
 
-        assert_eq!(q.dequeue(), Some((3, (), 9)));
-        assert_eq!(q.dequeue(), Some((1, (), 4)));
+        assert_eq!(q.dequeue(), Some((3, (), 5)));
+        assert_eq!(q.dequeue(), Some((1, (), 3)));
         assert_eq!(q.dequeue(), None);
         q.finish(&3, &());
         assert_eq!(q.dequeue(), None);
         q.finish(&1, &());
-        assert_eq!(q.dequeue(), Some((2, (), 3)));
+        assert_eq!(q.dequeue(), Some((2, (), 2)));
         assert_eq!(q.dequeue(), None);
         q.finish(&2, &());
-        assert_eq!(q.dequeue(), Some((4, (), 2)));
+        assert_eq!(q.dequeue(), Some((4, (), 1)));
         assert_eq!(q.dequeue(), None);
         q.finish(&4, &());
         assert_eq!(q.dequeue(), None);

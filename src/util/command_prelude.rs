@@ -502,6 +502,26 @@ pub trait CommandExt: Sized {
         )
     }
 
+    fn arg_ephemeral(self) -> Self {
+        self._arg(
+            flag(
+                "ephemeral",
+                "Use a temporary build directory that is deleted when the command exits",
+            )
+            .help_heading(heading::COMPILATION_OPTIONS),
+        )
+    }
+
+    fn arg_thin(self) -> Self {
+        self._arg(
+            flag(
+                "thin",
+                "Prune intermediate files from the build directory after linking (default)",
+            )
+            .help_heading(heading::COMPILATION_OPTIONS),
+        )
+    }
+
     fn arg_artifact_dir(self) -> Self {
         let unsupported_short_arg = {
             let value_parser = UnknownArgumentValueParser::suggest_arg("--artifact-dir");
@@ -629,6 +649,9 @@ pub trait ArgMatchesExt {
     fn workspace<'a>(&self, gctx: &'a GlobalContext) -> CargoResult<Workspace<'a>> {
         let root = self.root_manifest(gctx)?;
         let mut ws = Workspace::new(&root, gctx)?;
+        if self.flag("ephemeral") {
+            ws.set_ephemeral_build_dir()?;
+        }
         ws.set_resolve_honors_rust_version(self.honor_rust_version());
         if gctx.cli_unstable().avoid_dev_deps {
             ws.set_require_optional_deps(false);
@@ -824,6 +847,9 @@ Run `{cmd}` to see possible targets."
         build_config.future_incompat_report = self.flag("future-incompat-report");
         build_config.compile_time_deps_only = self.flag("compile-time-deps");
         build_config.timing_report = self.flag("timings");
+        if self.flag("thin") {
+            build_config.thin = true;
+        }
 
         if build_config.unit_graph {
             gctx.cli_unstable()

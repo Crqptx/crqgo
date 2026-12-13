@@ -115,6 +115,7 @@
 //! There are checks for read-only filesystems, which is generally ignored.
 
 use std::collections::hash_map;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -128,7 +129,7 @@ use tracing::{debug, trace};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::compiler::layout::SharedStorageLayout;
-use crate::compiler::shared_storage::{BuildManifest, UnitOutputEntry};
+use crate::compiler::shared_storage::{BuildManifest, CasIndexEntry, UnitOutputEntry};
 use crate::ops::CleanContext;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::interning::InternedString;
@@ -1369,6 +1370,147 @@ impl GlobalCacheTracker {
         Ok(())
     }
 
+    /// Get the paths to delete from a workspace build directory.
+    ///
+    /// Sweeps orphaned unit directories (`build/<pkg>/<META>/`) whose
+    /// fingerprint files have not been touched within
+    /// `max_age`, along with stale `incremental/` subdirectories. The build
+    /// directory root itself and profile directories are never deleted.
+    pub(crate) fn get_build_dir_items_to_clean(
+        build_dir: &Path,
+        max_age: Duration,
+        delete_paths: &mut Vec<PathBuf>,
+    ) -> CargoResult<()> {
+        if !build_dir.try_exists()? {
+            return Ok(());
+        }
+        let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
+            return Ok(());
+        };
+
+        // Profile directories live at `<build-dir>/<profile>/`, or at
+        // `<build-dir>/<target-triple>/<profile>/` when cross-compiling.
+        // A profile directory is identified by containing a `build/` or
+        // `incremental/` subdirectory (or is two levels deep).
+        let mut profile_dirs = Vec::new();
+        for level1 in Self::read_dir_paths(build_dir)? {
+            if Self::is_profile_dir(&level1) {
+                profile_dirs.push(level1);
+            } else {
+                for level2 in Self::read_dir_paths(&level1)? {
+                    if Self::is_profile_dir(&level2) {
+                        profile_dirs.push(level2);
+                    }
+                }
+            }
+        }
+
+        for profile_dir in profile_dirs {
+            // Orphaned unit directories: `build/<pkg>/<META>/`.
+            let build_root = profile_dir.join("build");
+            if build_root.is_dir() {
+                for pkg_dir in Self::read_dir_paths(&build_root)? {
+                    for meta_dir in Self::read_dir_paths(&pkg_dir)? {
+                        let last_used = Self::unit_last_used(&meta_dir);
+                        if let Some(last_used) = last_used
+                            && last_used < cutoff
+                        {
+                            delete_paths.push(meta_dir);
+                        }
+                    }
+                }
+            }
+
+            // Stale incremental subdirectories: `incremental/<crate>-<hash>/`.
+            let incremental = profile_dir.join("incremental");
+            if incremental.is_dir() {
+                for entry in Self::read_dir_paths(&incremental)? {
+                    if let Some(last_used) = Self::dir_newest_mtime(&entry, cutoff)
+                        && last_used < cutoff
+                    {
+                        delete_paths.push(entry);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns the last-used time for a unit directory, based on the newest
+    /// file in its `fingerprint/` directory.
+    ///
+    /// Cargo touches the fingerprint hash file on every use (fresh or
+    /// dirty), so the newest fingerprint file mtime tracks last use without
+    /// disturbing freshness references. This mirrors the external
+    /// "fingerprint cleaner" convention of keeping a unit directory while
+    /// any of its fingerprint files is recent. Falls back to the unit
+    /// directory's own mtime.
+    fn unit_last_used(meta_dir: &Path) -> Option<SystemTime> {
+        fn modified(path: &Path) -> Option<SystemTime> {
+            fs::metadata(path).ok()?.modified().ok()
+        }
+
+        let fingerprint_dir = meta_dir.join("fingerprint");
+        if let Ok(entries) = fs::read_dir(&fingerprint_dir) {
+            let newest = entries.flatten().filter_map(|e| modified(&e.path())).max();
+            if let Some(t) = newest {
+                return Some(t);
+            }
+        }
+        modified(meta_dir)
+    }
+
+    /// Returns the newest mtime of any file under `path`, stopping early
+    /// once a file at or after `cutoff` is found.
+    fn dir_newest_mtime(path: &Path, cutoff: SystemTime) -> Option<SystemTime> {
+        let mut newest: Option<SystemTime> = None;
+        for entry in WalkDir::new(path).into_iter().flatten() {
+            if entry.file_type().is_file()
+                && let Ok(metadata) = entry.metadata()
+                && let Ok(modified) = metadata.modified()
+            {
+                if modified >= cutoff {
+                    return Some(modified);
+                }
+                if newest.is_none_or(|n| modified > n) {
+                    newest = Some(modified);
+                }
+            }
+        }
+        if newest.is_none() {
+            // Empty directory or no readable files: use the directory mtime.
+            if let Ok(metadata) = fs::metadata(path)
+                && let Ok(modified) = metadata.modified()
+            {
+                newest = Some(modified);
+            }
+        }
+        newest
+    }
+
+    fn is_profile_dir(path: &Path) -> bool {
+        path.join("build").is_dir() || path.join("incremental").is_dir()
+    }
+
+    fn read_dir_paths(dir: &Path) -> CargoResult<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if path.is_dir() {
+                        paths.push(path);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(paths)
+    }
+
     /// Get the paths to delete from shared storage.
     ///
     /// This is a mark and sweep over `objects`. Build manifests used within `max_age` are the roots.
@@ -1394,9 +1536,14 @@ impl GlobalCacheTracker {
         })
     }
 
-    /// Returns the hashes of all objects reachable from build manifests used since `cutoff`.
+    /// Returns the hashes of all objects reachable from build manifests and
+    /// CAS index entries used since `cutoff`.
     ///
-    /// Build index entries last used before `cutoff` are added to `delete_paths`.
+    /// Build index entries last used before `cutoff` are added to `delete_paths`,
+    /// as are CAS index entries whose files have not been modified since
+    /// `cutoff` (or that fail to parse). Objects referenced by live CAS
+    /// index entries (unit outputs, dep-info, cached compiler output) are
+    /// marked live.
     fn mark_shared_storage_objects(
         storage: &SharedStorageLayout,
         cutoff: u128,
@@ -1424,6 +1571,43 @@ impl GlobalCacheTracker {
             if let Some(manifest) = read_shared_storage_object::<BuildManifest>(storage, hash)? {
                 live.insert(hash.to_owned());
                 units.extend(manifest.unit_outputs);
+            }
+            Ok(())
+        })?;
+
+        // CAS index entries are additional GC roots, aged by file mtime.
+        walk_partitioned_dir(&storage.index, |entry| {
+            let modified_millis = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis());
+            let Some(modified_millis) = modified_millis else {
+                delete_paths.push(entry.into_path());
+                return Ok(());
+            };
+            if modified_millis < cutoff {
+                delete_paths.push(entry.into_path());
+                return Ok(());
+            }
+            let parsed = std::fs::read(entry.path())
+                .ok()
+                .and_then(|contents| serde_json::from_slice::<CasIndexEntry>(&contents).ok());
+            match parsed {
+                Some(cas_entry) => {
+                    units.insert(cas_entry.unit_output);
+                    if let Some(hash) = cas_entry.dep_info {
+                        live.insert(hash);
+                    }
+                    if let Some(hash) = cas_entry.output_cache {
+                        live.insert(hash);
+                    }
+                }
+                None => {
+                    // Corrupt index entry: self-heal by deleting it.
+                    delete_paths.push(entry.into_path());
+                }
             }
             Ok(())
         })?;

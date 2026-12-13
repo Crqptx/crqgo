@@ -810,7 +810,7 @@ impl GlobalContext {
     }
 
     pub fn shared_storage_dir(&self) -> Option<PathBuf> {
-        if !self.cli_unstable().shared_object_storage {
+        if !self.cli_unstable().shared_object_storage_enabled() {
             return None;
         }
 

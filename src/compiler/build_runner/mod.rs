@@ -24,7 +24,7 @@ use super::unused_deps::UnusedDepState;
 use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileFlavor};
 use crate::compiler::compilation::{self, UnitOutput};
 use crate::compiler::locking::LockManager;
-use crate::compiler::{self, Unit, UserIntent, artifact};
+use crate::compiler::{self, Unit, UnitIndex, UserIntent, artifact};
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
 use crate::workspace::PackageId;
@@ -32,7 +32,7 @@ use crate::workspace::PackageId;
 mod compilation_files;
 use self::compilation_files::CompilationFiles;
 
-pub use self::compilation_files::{Metadata, OutputFile, UnitHash};
+pub use self::compilation_files::{Metadata, OutputFile, UnitHash, has_remap_path_prefix};
 
 /// Collection of all the stuff that is needed to perform a build.
 ///
@@ -104,6 +104,10 @@ pub struct BuildRunner<'a, 'gctx> {
     /// The hashes of the unit outputs (not the individual objects) that were used
     /// during the build.
     pub object_storage_outputs: BTreeSet<String>,
+
+    /// Lazily computed set of unit indices that are early-cutoff
+    /// candidates for this build (see `fingerprint::prepare_target`).
+    pub early_cutoff_candidates: Option<HashSet<UnitIndex>>,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -147,6 +151,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
             object_storage_outputs: BTreeSet::new(),
+            early_cutoff_candidates: None,
         })
     }
 

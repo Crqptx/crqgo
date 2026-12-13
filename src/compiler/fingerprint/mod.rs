@@ -73,7 +73,7 @@
 //! Target Name                                | ✓           | ✓                        | ✓
 //! `TargetKind` (bin/lib/etc.)                | ✓           | ✓                        | ✓
 //! Enabled Features                           | ✓           | ✓                        | ✓
-//! Declared Features                          | ✓           |                          |
+//! Declared Features                          |             |                          |[^10]
 //! Immediate dependency’s hashes              | ✓[^1]       | ✓                        | ✓
 //! [`CompileKind`] (host/target)              | ✓           | ✓                        | ✓
 //! `__CARGO_DEFAULT_LIB_METADATA`[^4]         |             | ✓                        | ✓
@@ -83,7 +83,7 @@
 //! Target flags (test/bench/for_host/edition) | ✓           |                          |
 //! -C incremental=… flag                      | ✓           |                          |
 //! mtime of sources                           | ✓[^3]       |                          |
-//! RUSTFLAGS/RUSTDOCFLAGS                     | ✓           | ✓[^7]                    |
+//! RUSTFLAGS/RUSTDOCFLAGS                     | ✓[^7]       | ✓[^7]                    |
 //! [`Lto`] flags                              | ✓           | ✓                        | ✓
 //! config settings[^5]                        | ✓           |                          |
 //! `is_std`                                   |             | ✓                        | ✓
@@ -113,6 +113,9 @@
 //!
 //! [^9]: Absolute source paths, for example registry deps,
 //!       are hashed after remapping when `trim-paths` is enabled.
+//!
+//! [^10]: Declared (but not enabled) features are recorded in the fingerprint
+//!        JSON for diagnostics only; they do not affect the fingerprint hash.
 //!
 //! When deciding what should go in the Metadata vs the Fingerprint, consider
 //! that some files (like dylibs) do not have a hash in their filename. Their
@@ -395,7 +398,7 @@ use std::time::SystemTime;
 
 use anyhow::Context as _;
 use anyhow::format_err;
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use filetime::FileTime;
@@ -406,6 +409,7 @@ use tracing::{debug, info};
 
 use super::BuildContext;
 use super::BuildRunner;
+use super::CompileMode;
 use super::FileFlavor;
 use super::Job;
 use super::Unit;
@@ -440,6 +444,231 @@ enum FingerprintComparison {
     },
 }
 
+/// Determines whether a dirty unit is an early-cutoff candidate: its only
+/// dirtiness is that a dependency is stale (about to be rebuilt), its own
+/// local inputs are still fresh, and every dependency's recorded `.rmeta`
+/// API hash matches the hash recorded in this unit's previous fingerprint.
+///
+/// When this returns `Some`, the unit is enqueued as fresh with a runtime
+/// gate (see `Job::set_early_cutoff`): after dependencies finish, if every
+/// dep's newly computed API hash still matches the recorded one, the unit
+/// replays its cached output instead of recompiling; otherwise it compiles
+/// normally. Planning-time freshness alone would be unsound, because a
+/// public API edit in a dep is only observable once the dep has rebuilt.
+///
+/// Returns `(dep fingerprint, recorded API hash)` per dependency.
+fn early_cutoff_candidate(
+    build_runner: &mut BuildRunner<'_, '_>,
+    _unit: &Unit,
+    fingerprint: &Fingerprint,
+    loc: &Path,
+) -> Option<Vec<(Arc<Fingerprint>, u64)>> {
+    if build_runner.early_cutoff_candidates.is_none() {
+        let set = compute_early_cutoff_candidates(build_runner);
+        build_runner.early_cutoff_candidates = Some(set);
+    }
+    if !build_runner
+        .early_cutoff_candidates
+        .as_ref()
+        .unwrap()
+        .contains(&fingerprint.index)
+    {
+        return None;
+    }
+
+    let old_json = paths::read(&loc.with_extension("json")).ok()?;
+    let old: Fingerprint = serde_json::from_str(&old_json).ok()?;
+    if old.deps.len() != fingerprint.deps.len() {
+        return None;
+    }
+    let mut deps = Vec::with_capacity(fingerprint.deps.len());
+    for (new_dep, old_dep) in fingerprint.deps.iter().zip(old.deps.iter()) {
+        let recorded = old_dep.api_hash_value();
+        let placeholder = new_dep.fingerprint.api_hash()?;
+        // The fixpoint set already validated this pair: the recorded
+        // value is either the placeholder itself, the dep's full hash
+        // (transition from before API hashes existed), or the dep is
+        // itself a candidate (whose placeholder is the gate reference).
+        let gate_recorded = if placeholder == recorded {
+            recorded
+        } else {
+            placeholder
+        };
+        deps.push((Arc::clone(&new_dep.fingerprint), gate_recorded));
+    }
+    Some(deps)
+}
+
+/// Per-unit data for the early-cutoff fixpoint computation.
+struct CutoffLocal {
+    /// (dep unit index, placeholder API hash, recorded API hash, dep full hash)
+    deps: Vec<(UnitIndex, Option<u64>, u64, u64)>,
+    /// Unit indices that depend on this unit.
+    dependents: Vec<UnitIndex>,
+}
+
+/// Computes the greatest fixpoint set of early-cutoff candidate units.
+///
+/// A unit is locally eligible when its only dirtiness is a stale dep, its
+/// local inputs are fresh, and every dep has a placeholder `.rmeta` API
+/// hash. The fixpoint then iteratively removes units where a dep's
+/// recorded API hash matches neither its placeholder nor its full hash
+/// (unless the dep is itself a candidate), or where a dependent will
+/// compile in this build (neither fresh nor a candidate): replaying such
+/// a unit would leave the dependent compiling against metadata that
+/// embeds the dep's previous crate hash (E0460).
+fn compute_early_cutoff_candidates(build_runner: &mut BuildRunner<'_, '_>) -> HashSet<UnitIndex> {
+    let units: Vec<Unit> = build_runner.bcx.unit_graph.keys().cloned().collect();
+
+    let mut locals: HashMap<UnitIndex, CutoffLocal> = HashMap::default();
+    let mut fresh_normal: HashSet<UnitIndex> = HashSet::default();
+
+    for unit in &units {
+        // Doctest units have no fingerprint (`calculate` panics on them);
+        // they also cannot be dependents whose compilation status matters
+        // here beyond being conservatively treated as compiling.
+        if unit.mode.is_doc_test() {
+            continue;
+        }
+        let Ok(fp) = calculate(build_runner, unit) else {
+            continue;
+        };
+        let loc = build_runner.files().fingerprint_file_path(unit, "");
+        if matches!(
+            compare_old_fingerprint(unit, &loc, &fp, false),
+            FingerprintComparison::Fresh
+        ) {
+            fresh_normal.insert(fp.index);
+        }
+        if let Some(local) = cutoff_local_eligible(build_runner, unit, &fp, &loc) {
+            locals.insert(fp.index, local);
+        }
+    }
+
+    let mut candidates: HashSet<UnitIndex> = locals.keys().cloned().collect();
+    loop {
+        let removed: Vec<UnitIndex> = candidates
+            .iter()
+            .filter(|idx| {
+                let local = &locals[*idx];
+                let dep_ok = local
+                    .deps
+                    .iter()
+                    .all(|(dep_index, placeholder, recorded, full)| {
+                        *placeholder == Some(*recorded)
+                            || *recorded == *full
+                            || candidates.contains(dep_index)
+                    });
+                let dependents_ok = local
+                    .dependents
+                    .iter()
+                    .all(|d| candidates.contains(d) || fresh_normal.contains(d));
+                !(dep_ok && dependents_ok)
+            })
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            break;
+        }
+        for idx in removed {
+            candidates.remove(&idx);
+        }
+    }
+    candidates
+}
+
+/// Checks the per-unit (non-graph) early-cutoff eligibility conditions.
+fn cutoff_local_eligible(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    fingerprint: &Fingerprint,
+    loc: &Path,
+) -> Option<CutoffLocal> {
+    if !matches!(
+        unit.mode,
+        CompileMode::Build | CompileMode::Check { test: false }
+    ) {
+        return None;
+    }
+
+    // Linking units (binaries, tests, benches, examples, dylibs/cdylibs,
+    // proc-macros) must never skip compilation via early cutoff in
+    // Build/Test modes: their outputs embed dep crate hashes, so replaying
+    // them after a dep rebuilt with a private-only edit would either
+    // stale-link the final artifact or fail downstream with E0460. Only
+    // non-linking units (intermediate rlibs, `cargo check` units) may be
+    // cut off; the fixpoint's dependent condition then also forces their
+    // lib dependencies to compile whenever a linking dependent will.
+    if (matches!(unit.mode, CompileMode::Build) || unit.mode.is_rustc_test())
+        && unit.requires_upstream_objects()
+    {
+        return None;
+    }
+
+    // Only dependency-driven dirtiness is cutoff-eligible.
+    // `check_filesystem` checks outputs and deps before local inputs, so
+    // local freshness is verified separately below.
+    match &fingerprint.fs_status {
+        FsStatus::StaleDepFingerprint { .. } | FsStatus::StaleDependency { .. } => {}
+        _ => return None,
+    }
+
+    let old_json = paths::read(&loc.with_extension("json")).ok()?;
+    let old: Fingerprint = serde_json::from_str(&old_json).ok()?;
+    if old.deps.len() != fingerprint.deps.len() {
+        return None;
+    }
+
+    // Local inputs must be fresh.
+    let build_root = build_root(build_runner);
+    let ws_root = build_runner.bcx.ws.root().to_path_buf();
+    let cargo_exe = build_runner.bcx.gctx.cargo_exe().ok()?;
+    {
+        let local = fingerprint.local.lock().unwrap();
+        for local in local.iter() {
+            let stale = local
+                .find_stale_item(
+                    &mut build_runner.mtime_cache,
+                    &mut build_runner.checksum_cache,
+                    &unit.pkg,
+                    &build_root,
+                    &ws_root,
+                    &cargo_exe,
+                    build_runner.bcx.gctx,
+                )
+                .ok()?;
+            if stale.is_some() {
+                return None;
+            }
+        }
+    }
+
+    let mut deps = Vec::with_capacity(fingerprint.deps.len());
+    for (new_dep, old_dep) in fingerprint.deps.iter().zip(old.deps.iter()) {
+        if new_dep.pkg_id != old_dep.pkg_id || new_dep.name != old_dep.name {
+            return None;
+        }
+        // Units without `.rmeta` (proc-macros, build scripts) have no
+        // placeholder API hash and always force dependents to rebuild.
+        deps.push((
+            new_dep.fingerprint.index,
+            new_dep.fingerprint.api_hash(),
+            old_dep.api_hash_value(),
+            new_dep.fingerprint.hash_u64(),
+        ));
+    }
+
+    let dependents = build_runner
+        .bcx
+        .unit_graph
+        .iter()
+        .filter(|(_, deps)| deps.iter().any(|dep| &dep.unit == unit))
+        .map(|(dependent, _)| build_runner.bcx.unit_to_index[dependent])
+        .collect();
+
+    Some(CutoffLocal { deps, dependents })
+}
+
 /// Determines if a [`Unit`] is up-to-date, and if not prepares necessary work to
 /// update the persisted fingerprint.
 ///
@@ -472,23 +701,34 @@ pub fn prepare_target(
     // compare it to an old version, if any, and attempt to print diagnostic
     // information about failed comparisons to aid in debugging.
     let fingerprint = calculate(build_runner, unit)?;
-    let mtime_on_use = build_runner.bcx.gctx.cli_unstable().mtime_on_use;
-    let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force)
-    {
+    let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, force) {
         FingerprintComparison::Fresh => None,
         FingerprintComparison::Dirty { reason } => Some(reason),
+    };
+
+    // Early cutoff: if the only dirtiness is a stale dependency whose
+    // recorded API hash still matches, this unit may not need to rebuild
+    // at all. The decision is deferred to a runtime gate in the job (see
+    // `early_cutoff_candidate`); for logging and scheduling purposes the
+    // unit is treated as fresh.
+    let cutoff_deps = if dirty_reason.is_some() && !force {
+        early_cutoff_candidate(build_runner, unit, &fingerprint, &loc)
+    } else {
+        None
     };
 
     if let Some(logger) = bcx.logger {
         let index = bcx.unit_to_index[unit];
         let mut cause = None;
         let status = match dirty_reason.as_ref() {
-            Some(reason) if reason.is_fresh_build() => util::log_message::FingerprintStatus::New,
-            Some(reason) => {
+            Some(reason) if cutoff_deps.is_none() && reason.is_fresh_build() => {
+                util::log_message::FingerprintStatus::New
+            }
+            Some(reason) if cutoff_deps.is_none() => {
                 cause = Some(reason.clone());
                 util::log_message::FingerprintStatus::Dirty
             }
-            None => util::log_message::FingerprintStatus::Fresh,
+            _ => util::log_message::FingerprintStatus::Fresh,
         };
         logger.log(LogMessage::UnitFingerprint {
             index,
@@ -588,6 +828,17 @@ pub fn prepare_target(
         Work::new(move |_| write_fingerprint(&loc, &fingerprint))
     };
 
+    if let Some(cutoff_deps) = cutoff_deps {
+        // Fresh for scheduling/logging purposes, with the fingerprint
+        // write chained after the gate work (which the caller installs
+        // via `Job::before`): if the gate replays, this rewrites the
+        // same fingerprint; if it compiles, it records the new one.
+        let mut job = Job::new_fresh();
+        job.after(write_fingerprint);
+        job.set_early_cutoff(cutoff_deps);
+        return Ok(job);
+    }
+
     Ok(Job::new_dirty(write_fingerprint, dirty_reason))
 }
 
@@ -605,6 +856,17 @@ struct DepFingerprint {
     /// The dependency's fingerprint we recursively point to, containing all the
     /// other hash information we'd otherwise need.
     fingerprint: Arc<Fingerprint>,
+    /// Snapshot of the dep's effective API hash taken when this
+    /// `DepFingerprint` was constructed (planning time), for deps that
+    /// emit `.rmeta`. Serialized and hashed instead of reading the dep's
+    /// live API hash at write time: a pipelined dependent may finish (and
+    /// write its fingerprint) before the dep's worker has recorded its
+    /// new `.rmeta` hash, and the snapshot is the deterministic value
+    /// both sides compare. `None` for deps without `.rmeta` (build
+    /// scripts, proc-macros), whose fingerprints can legitimately change
+    /// at write time (e.g. regenerated `rerun-if` locals) and which
+    /// therefore use the live effective hash as before.
+    api_hash: Option<u64>,
 }
 
 /// A fingerprint can be considered to be a "short string" representing the
@@ -663,6 +925,15 @@ pub struct Fingerprint {
     /// The rustc target. This is only relevant for `.json` files, otherwise
     /// the metadata hash segregates the units.
     compile_kind: u64,
+    /// Hash of the `.rmeta` file bytes produced by this unit, used for
+    /// early cutoff of downstream units. `None` until computed, or when
+    /// this unit does not emit `.rmeta` (proc-macros, binaries, build
+    /// scripts), in which case downstream units fall back to the full
+    /// fingerprint hash. Interior mutability mirrors `local`: the hash is
+    /// computed by the worker thread after rustc produces the `.rmeta`,
+    /// long after this fingerprint was calculated at planning time.
+    #[serde(default)]
+    api_hash: Mutex<Option<u64>>,
 
     /// Cached hash of the [`Fingerprint`] struct. Used to improve performance
     /// for hashing.
@@ -765,7 +1036,7 @@ impl Serialize for DepFingerprint {
             &self.pkg_id,
             &self.name,
             &self.public,
-            &self.fingerprint.hash_u64(),
+            &self.api_hash_value(),
         )
             .serialize(ser)
     }
@@ -781,8 +1052,10 @@ impl<'de> Deserialize<'de> for DepFingerprint {
             pkg_id,
             name: name.into(),
             public,
+            api_hash: Some(hash),
             fingerprint: Arc::new(Fingerprint {
                 memoized_hash: Mutex::new(Some(hash)),
+                api_hash: Mutex::new(Some(hash)),
                 ..Fingerprint::new()
             }),
         })
@@ -1045,6 +1318,7 @@ impl Fingerprint {
             rustflags: Vec::new(),
             config: 0,
             compile_kind: 0,
+            api_hash: Mutex::new(None),
             memoized_hash: Mutex::new(None),
             index: UnitIndex::default(),
             fs_status: FsStatus::Stale,
@@ -1069,6 +1343,25 @@ impl Fingerprint {
         let ret = util::hash_u64(self);
         *self.memoized_hash.lock().unwrap() = Some(ret);
         ret
+    }
+
+    /// The `.rmeta` API hash of this unit, if one has been recorded.
+    pub(crate) fn api_hash(&self) -> Option<u64> {
+        *self.api_hash.lock().unwrap()
+    }
+
+    /// Records the `.rmeta` API hash computed by the worker thread (or
+    /// carried over from the previous fingerprint file at calculation
+    /// time).
+    pub(crate) fn set_api_hash(&self, hash: u64) {
+        *self.api_hash.lock().unwrap() = Some(hash);
+    }
+
+    /// The effective hash downstream units should use for this dependency:
+    /// the `.rmeta` API hash when available, falling back to the full
+    /// fingerprint hash for units that do not emit `.rmeta`.
+    pub(crate) fn api_hash_value(&self) -> u64 {
+        self.api_hash().unwrap_or_else(|| self.hash_u64())
     }
 
     /// Compares this fingerprint with an old version which was previously
@@ -1221,7 +1514,10 @@ impl Fingerprint {
                 };
             }
 
-            if a.fingerprint.hash_u64() != b.fingerprint.hash_u64() {
+            // Only report a dep API change here when the filesystem is
+            // otherwise up to date; when a dep is stale, the fs-status
+            // reason below ("dependency was rebuilt") is more accurate.
+            if a.api_hash_value() != b.api_hash_value() && self.fs_status.up_to_date() {
                 return DirtyReason::UnitDependencyInfoChanged {
                     unit: a.fingerprint.index,
                 };
@@ -1359,12 +1655,122 @@ impl Fingerprint {
     }
 }
 
+/// Everything needed to compute a unit's `.rmeta` API hash for early
+/// cutoff, from the `.rmeta` file plus the previous translated dep-info
+/// (for the source file list).
+pub(crate) struct ApiHashTarget {
+    pub fingerprint: Arc<Fingerprint>,
+    pub rmeta_path: PathBuf,
+    pub dep_info_path: PathBuf,
+    pub pkg_root: PathBuf,
+    pub build_root: PathBuf,
+    pub ws_root: PathBuf,
+    pub rustc_version: String,
+    /// Raw rustc dep-info (`.d`) path, used as a fallback source list when
+    /// no translated dep-info exists yet (e.g. the very first build). Raw
+    /// paths may be relative to the workspace root.
+    pub raw_dep_info_path: Option<PathBuf>,
+}
+
+impl ApiHashTarget {
+    /// Computes the API hash of the `.rmeta` file.
+    ///
+    /// Raw `.rmeta` bytes change on *any* source edit, including private
+    /// ones, because rustc embeds SHA-256 hashes of source file contents
+    /// in the metadata (and a header hash derived from them). To hash
+    /// only the public metadata, zero out every occurrence of each dep-info
+    /// source file's SHA-256 and the 16-byte header hash field that
+    /// immediately precedes the embedded rustc version string, then hash
+    /// the remainder with blake3. Public signature/type/inline changes
+    /// alter the remaining bytes and are detected; private or comment-only
+    /// edits only alter the masked regions. If the current rustc format
+    /// does not match these patterns, nothing is masked for the missing
+    /// pattern and the hash simply changes more often (safe: dependents
+    /// rebuild).
+    pub(crate) fn compute(&self) -> Option<u64> {
+        let mut bytes = std::fs::read(&self.rmeta_path).ok()?;
+
+        // Union of translated dep-info sources and raw rustc dep-info
+        // sources. The translated list is empty for non-local packages
+        // (package files are dropped during translation), while the raw
+        // list may be missing early in a first build; using both keeps
+        // masking consistent across builds.
+        let mut sources: Vec<PathBuf> = Vec::new();
+        if let Ok(Some(info)) = parse_dep_info(
+            &self.pkg_root,
+            &self.build_root,
+            &self.ws_root,
+            &self.dep_info_path,
+        ) {
+            sources.extend(info.files.keys().cloned());
+        }
+        if let Some(raw) = &self.raw_dep_info_path
+            && let Ok(info) = dep_info::parse_rustc_dep_info(raw)
+        {
+            for p in info.files.keys() {
+                let resolved = if p.is_absolute() {
+                    p.clone()
+                } else {
+                    self.ws_root.join(p)
+                };
+                if !sources.contains(&resolved) {
+                    sources.push(resolved);
+                }
+            }
+        }
+        {
+            for source in &sources {
+                let Ok(content) = std::fs::read(source) else {
+                    continue;
+                };
+                let Ok(checksum) = dep_info::Checksum::compute(
+                    dep_info::ChecksumAlgo::Sha256,
+                    std::io::Cursor::new(&content),
+                ) else {
+                    continue;
+                };
+                let hash = *checksum.value();
+                let mut positions = Vec::new();
+                for window in bytes.windows(32) {
+                    if window == hash.as_slice() {
+                        positions.push(window.as_ptr() as usize - bytes.as_ptr() as usize);
+                    }
+                }
+                for pos in positions {
+                    bytes[pos..pos + 32].fill(0);
+                }
+            }
+        }
+
+        let needle = format!("rustc {} (", self.rustc_version);
+        if let Some(pos) = find_subslice(&bytes, needle.as_bytes())
+            && pos >= 17
+        {
+            bytes[pos - 17..pos - 1].fill(0);
+        }
+
+        let hash = blake3::hash(&bytes);
+        Some(u64::from_le_bytes(hash.as_bytes()[..8].try_into().ok()?))
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
 impl hash::Hash for Fingerprint {
     fn hash<H: Hasher>(&self, h: &mut H) {
         let Fingerprint {
             rustc,
             ref features,
-            ref declared_features,
+            // `declared_features` is intentionally not hashed: merely
+            // declaring (but not enabling) a new feature does not change the
+            // compilation, so it must not invalidate the fingerprint. It is
+            // still serialized so that `cargo report rebuilds` can explain
+            // rebuilds, and `compare` still reports it as a diagnostic.
+            declared_features: _,
             target,
             profile,
             path,
@@ -1373,16 +1779,28 @@ impl hash::Hash for Fingerprint {
             ref rustflags,
             config,
             compile_kind,
+            // `api_hash` itself is not hashed into the full fingerprint;
+            // it is the value dependents hash instead of this unit's full
+            // hash (see the dep loop below).
+            api_hash: _,
             memoized_hash: _,
             index: _,
             fs_status: _,
             outputs: _,
         } = *self;
         let local = local.lock().unwrap();
+        // Match `Metadata.unit_id` hashing (`compilation_files.rs`): when
+        // `--remap-path-prefix` may be present, ignore rustflags entirely so
+        // that absolute remap paths (which exist to make builds reproducible)
+        // do not trash the fingerprint cache.
+        let rustflags: &[String] = if super::build_runner::has_remap_path_prefix(rustflags) {
+            &[]
+        } else {
+            rustflags
+        };
         (
             rustc,
             features,
-            declared_features,
             target,
             path,
             profile,
@@ -1394,23 +1812,29 @@ impl hash::Hash for Fingerprint {
             .hash(h);
 
         h.write_usize(deps.len());
-        for DepFingerprint {
-            pkg_id,
-            name,
-            public,
-            fingerprint,
-        } in deps
-        {
-            pkg_id.hash(h);
-            name.hash(h);
-            public.hash(h);
-            // use memoized dep hashes to avoid exponential blowup
-            h.write_u64(fingerprint.hash_u64());
+        for dep in deps.iter() {
+            dep.pkg_id.hash(h);
+            dep.name.hash(h);
+            dep.public.hash(h);
+            // Hash the dep's effective API hash (its `.rmeta` hash when
+            // available, else its full fingerprint hash) so private
+            // changes in a dep that do not affect its public metadata do
+            // not change this unit's fingerprint hash. Use memoized dep
+            // hashes to avoid exponential blowup.
+            h.write_u64(dep.api_hash_value());
         }
     }
 }
 
 impl DepFingerprint {
+    /// The effective API hash of this dependency (see
+    /// [`Fingerprint::api_hash_value`]): the planning-time snapshot for
+    /// `.rmeta`-emitting deps, or the live value otherwise.
+    fn api_hash_value(&self) -> u64 {
+        self.api_hash
+            .unwrap_or_else(|| self.fingerprint.api_hash_value())
+    }
+
     fn new(build_runner: &mut BuildRunner<'_, '_>, dep: &UnitDep) -> CargoResult<DepFingerprint> {
         let fingerprint = calculate(build_runner, &dep.unit)?;
         // We need to be careful about what we hash here. We have a goal of
@@ -1433,6 +1857,7 @@ impl DepFingerprint {
             pkg_id,
             name: dep.extern_crate_name,
             public: dep.public,
+            api_hash: fingerprint.api_hash(),
             fingerprint,
         })
     }
@@ -1498,6 +1923,30 @@ impl StaleItem {
     }
 }
 
+/// Determines the fingerprint method that is actually in effect for a build.
+///
+/// `build.fingerprint = "content"` is honored whenever checksum freshness is
+/// enabled (which `crqgo` does by default; see
+/// [`CliUnstable::checksum_freshness_enabled`][crate::workspace::features::CliUnstable::checksum_freshness_enabled]).
+/// Content mode requires rustc to emit per-file checksums in dep-info files
+/// via the nightly-only `-Zchecksum-hash-algorithm` flag, so on non-nightly
+/// toolchains this falls back to mtime-based freshness rather than passing
+/// an unsupported flag to rustc or rebuilding perpetually on missing checksums.
+pub(crate) fn effective_fingerprint_method(
+    build_runner: &BuildRunner<'_, '_>,
+) -> CargoResult<FingerprintMethod> {
+    let gctx = build_runner.bcx.gctx;
+    let requested = gctx.build_config()?.fingerprint.unwrap_or_default();
+    if requested == FingerprintMethod::Content
+        && gctx.cli_unstable().checksum_freshness_enabled()
+        && crate::workspace::features::is_nightly_toolchain(&build_runner.bcx.rustc().version)
+    {
+        Ok(FingerprintMethod::Content)
+    } else {
+        Ok(FingerprintMethod::Mtime)
+    }
+}
+
 /// Calculates the fingerprint for a [`Unit`].
 ///
 /// This fingerprint is used by Cargo to learn about when information such as:
@@ -1524,6 +1973,27 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     } else {
         calculate_normal(build_runner, unit)?
     };
+
+    // Carry over the previous `.rmeta` API hash for units that emit
+    // `.rmeta`: downstream fingerprints hash this value, so it must be
+    // populated at planning time. The new hash is computed by the worker
+    // thread after rustc produces the `.rmeta` (see `rustc` in
+    // `compiler/mod.rs`), overwriting this placeholder.
+    {
+        let emits_rmeta = build_runner
+            .outputs(unit)?
+            .iter()
+            .any(|output| output.flavor == FileFlavor::Rmeta);
+        if emits_rmeta {
+            let loc = build_runner.files().fingerprint_file_path(unit, "");
+            if let Ok(old_json) = paths::read(&loc.with_extension("json"))
+                && let Ok(old) = serde_json::from_str::<Fingerprint>(&old_json)
+                && let Some(api_hash) = old.api_hash()
+            {
+                fingerprint.set_api_hash(api_hash);
+            }
+        }
+    }
 
     // After we built the initial `Fingerprint` be sure to update the
     // `fs_status` field of it.
@@ -1590,16 +2060,7 @@ fn calculate_normal(
     } else {
         let dep_info = dep_info_loc(build_runner, unit);
         let dep_info = dep_info.strip_prefix(&build_root).unwrap().to_path_buf();
-        let fingerprint = if build_runner.bcx.gctx.cli_unstable().checksum_freshness {
-            build_runner
-                .bcx
-                .gctx
-                .build_config()?
-                .fingerprint
-                .unwrap_or_default()
-        } else {
-            FingerprintMethod::Mtime
-        };
+        let fingerprint = effective_fingerprint_method(build_runner)?;
         vec![LocalFingerprint::CheckDepInfo {
             dep_info,
             fingerprint,
@@ -1717,6 +2178,7 @@ fn calculate_normal(
         rustflags: extra_flags,
         config: Hasher::finish(&config),
         compile_kind,
+        api_hash: Mutex::new(None),
         memoized_hash: Mutex::new(None),
         index: build_runner.bcx.unit_to_index[unit],
         fs_status: FsStatus::Stale,
@@ -2019,11 +2481,18 @@ fn compare_old_fingerprint(
     unit: &Unit,
     old_hash_path: &Path,
     new_fingerprint: &Fingerprint,
-    mtime_on_use: bool,
     forced: bool,
 ) -> FingerprintComparison {
-    if mtime_on_use {
-        // update the mtime so other cleaners know we used it
+    // Unconditionally update the fingerprint hash file's mtime so cleaners
+    // (build-dir GC) know this unit directory was used. This used to require
+    // `-Zmtime-on-use`.
+    //
+    // Only the hash file is touched, never the `.timestamp` file: the
+    // timestamp file's mtime is the freshness reference downstream units
+    // compare against (`StaleDependency`), so updating it on a fresh hit
+    // would falsely invalidate dependents. The hash file has no such role,
+    // which is what makes it suitable as the last-used marker.
+    {
         let t = FileTime::from_system_time(SystemTime::now());
         debug!("mtime-on-use forcing {:?} to {}", old_hash_path, t);
         paths::set_file_time_no_err(old_hash_path, t);
@@ -2088,7 +2557,7 @@ fn _compare_old_fingerprint(
 }
 
 /// Calculates the fingerprint of a unit thats contains no dep-info files.
-fn pkg_fingerprint(bcx: &BuildContext<'_, '_>, pkg: &Package) -> CargoResult<String> {
+pub(crate) fn pkg_fingerprint(bcx: &BuildContext<'_, '_>, pkg: &Package) -> CargoResult<String> {
     let source_id = pkg.package_id().source_id();
     let sources = bcx.packages.sources();
 
