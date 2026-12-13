@@ -380,7 +380,12 @@ fn compile<'gctx>(
                     build_runner
                         .object_storage_outputs
                         .insert(unit_output_hash.clone());
-                } else if job.freshness().is_dirty() {
+                } else if job.freshness().is_dirty() || job.has_early_cutoff() {
+                    // Early-cutoff gate jobs are Fresh for scheduling, but
+                    // the gate may compile for real, replacing outputs the
+                    // recorded output-hash describes. Treat them like
+                    // dirty jobs for dedup/indexing so the new outputs are
+                    // indexed (the dedup step is harmless on replay).
                     _ = std::fs::remove_file(&cached_hash_file);
 
                     add_deduplicate_step(&mut job);
@@ -943,6 +948,7 @@ fn should_restore_from_cas(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> b
     rustc.wrapper.is_none()
         && rustc.workspace_wrapper.is_none()
         && build_runner.files().shared_storage().is_some()
+        && !build_runner.files().cas_build_script_affected(unit)
         && !unit.is_local()
         && !unit.is_std
         && matches!(
@@ -2189,6 +2195,18 @@ pub fn lib_search_paths(
 /// 3. Don't include direct dependencies because they are passed with `--extern` and rustc does not
 ///    need `-L` if it was already passed as `--extern`
 fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<PathBuf> {
+    if let Some(cached) = build_runner.dep_paths_cache.borrow().get(unit) {
+        return (**cached).clone();
+    }
+    let paths = compute_dep_paths_for_args(unit, build_runner);
+    build_runner
+        .dep_paths_cache
+        .borrow_mut()
+        .insert(unit.clone(), Arc::new(paths.clone()));
+    paths
+}
+
+fn compute_dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<PathBuf> {
     let direct = build_runner.unit_deps(unit);
     if direct.is_empty() {
         return Vec::new();

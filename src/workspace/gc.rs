@@ -345,6 +345,32 @@ impl<'a, 'gctx> Gc<'a, 'gctx> {
             )?;
             clean_ctx.remove_paths(&delete_paths)?;
         }
+        // Sweep ephemeral build directories leaked by killed/crashed
+        // builds (their RAII guards never ran). GC holds the package
+        // cache lock, so no live build can be using one here.
+        if let Some(max_age) = gc_opts.max_build_dir_age {
+            let tmp_root = self.gctx.cargo_home().join("tmp").into_path_unlocked();
+            if tmp_root.is_dir()
+                && let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age)
+            {
+                let mut delete_paths = Vec::new();
+                for entry in std::fs::read_dir(&tmp_root)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let is_ephemeral = path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("ephemeral-"));
+                    if is_ephemeral
+                        && path.is_dir()
+                        && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+                        && modified < cutoff
+                    {
+                        delete_paths.push(path);
+                    }
+                }
+                clean_ctx.remove_paths(&delete_paths)?;
+            }
+        }
         Ok(())
     }
 }

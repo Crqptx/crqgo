@@ -8,7 +8,7 @@ use anyhow::bail;
 use blake3::Hash;
 use cargo_util::paths::{self, create_dir_all};
 use serde::{Deserialize, Serialize};
-use tracing::{instrument, trace};
+use tracing::{debug, instrument, trace};
 
 use crate::CargoResult;
 use crate::compiler::layout::SharedStorageLayout;
@@ -41,10 +41,6 @@ impl SharedStorage {
             layout: SharedStorageLayout::new(&root),
             force_hardlink,
         })
-    }
-
-    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<String> {
-        Ok(self.insert_or_dedup_unit(out_dir, None, None)?.unit_output)
     }
 
     /// Inserts (or deduplicates) every file in a unit's output directory,
@@ -215,6 +211,25 @@ impl SharedStorage {
             };
         if !materialized {
             bail!("failed to materialize object {hash} to {}", dest.display());
+        }
+        // Verify the staged content hashes to the expected object name.
+        // A corrupted or truncated object (disk damage, partial GC, or a
+        // hardlinked local file mutated through the shared inode) must
+        // fail the restore so the caller falls back to recompiling,
+        // rather than silently materializing bad artifacts.
+        {
+            let actual = crate::compiler::shared_storage::hash(&staged)?
+                .to_hex()
+                .to_string();
+            if actual != hash {
+                debug!(
+                    %hash,
+                    %actual,
+                    "CAS object failed integrity check, deleting corrupt object"
+                );
+                let _ = std::fs::remove_file(&storage_path);
+                bail!("CAS object {hash} failed integrity check (actual {actual})");
+            }
         }
         std::fs::set_permissions(&staged, metadata.permissions())?;
         let times = std::fs::FileTimes::new()

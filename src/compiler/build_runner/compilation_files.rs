@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use tracing::{debug, warn};
@@ -143,6 +143,10 @@ pub struct CompilationFiles<'a, 'gctx> {
     /// Deterministic CAS input key for each unit, computed only when
     /// shared object storage is initialized.
     cas_keys: HashMap<Unit, String>,
+    /// Units that must not be CAS-restored because they or a transitive
+    /// dependency run a build script (whose outputs are not captured by
+    /// the CAS input key).
+    cas_build_script_affected: HashSet<Unit>,
     /// For each Unit, a list all files produced.
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
     /// The shared object storage
@@ -222,6 +226,11 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         } else {
             HashMap::default()
         };
+        let cas_build_script_affected = if shared_storage.is_some() {
+            compute_build_script_affected(build_runner)
+        } else {
+            HashSet::default()
+        };
         Ok(CompilationFiles {
             host,
             target,
@@ -230,6 +239,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             ws: build_runner.bcx.ws,
             metas,
             cas_keys,
+            cas_build_script_affected,
             outputs,
             shared_storage,
         })
@@ -258,6 +268,13 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// See [`compute_cas_key`].
     pub fn cas_key(&self, unit: &Unit) -> Option<String> {
         self.cas_keys.get(unit).cloned()
+    }
+
+    /// Whether this unit (or a transitive dependency) runs a build
+    /// script, making its outputs depend on build script execution
+    /// environment beyond what the CAS input key captures.
+    pub fn cas_build_script_affected(&self, unit: &Unit) -> bool {
+        self.cas_build_script_affected.contains(unit)
     }
 
     /// Gets the short hash based only on the `PackageId`.
@@ -945,6 +962,48 @@ fn compute_metadata(
 /// into [`compute_cas_key`] change incompatibly.
 const CAS_KEY_VERSION: u64 = 2;
 
+/// Computes the set of units that are themselves a build script run (or
+/// compile) or transitively depend on one. Such units' outputs can depend
+/// on build script execution (environment probes, generated code) that
+/// the CAS input key does not capture, so they must never be restored.
+fn compute_build_script_affected(build_runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
+    fn affected(
+        unit: &Unit,
+        build_runner: &BuildRunner<'_, '_>,
+        memo: &mut HashMap<Unit, bool>,
+        visiting: &mut HashSet<Unit>,
+    ) -> bool {
+        if let Some(v) = memo.get(unit) {
+            return *v;
+        }
+        if !visiting.insert(unit.clone()) {
+            return false;
+        }
+        let mut result = unit.mode.is_run_custom_build() || unit.target.is_custom_build();
+        if !result {
+            for dep in build_runner.unit_deps(unit) {
+                if affected(&dep.unit, build_runner, memo, visiting) {
+                    result = true;
+                    break;
+                }
+            }
+        }
+        visiting.remove(unit);
+        memo.insert(unit.clone(), result);
+        result
+    }
+
+    let mut memo = HashMap::default();
+    let mut visiting = HashSet::default();
+    let mut out = HashSet::default();
+    for unit in build_runner.bcx.unit_graph.keys() {
+        if affected(unit, build_runner, &mut memo, &mut visiting) {
+            out.insert(unit.clone());
+        }
+    }
+    out
+}
+
 /// Gets the CAS input key for the given [`Unit`], computing it recursively
 /// for dependencies when needed. Mirrors [`metadata_of`].
 fn cas_key_of<'a>(
@@ -1033,6 +1092,10 @@ fn compute_cas_key(
         .info(unit.kind)
         .should_embed_metadata()
         .hash(&mut hasher);
+
+    // Linker choice from target config (not in rustflags) affects linked
+    // outputs for bins/dylibs.
+    format!("{:?}", bcx.target_data.target_config(unit.kind).linker).hash(&mut hasher);
 
     let default = Vec::new();
     let extra_args = bcx.extra_args_for(unit).unwrap_or(&default);

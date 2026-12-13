@@ -105,45 +105,53 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// this node finishes. Scheduling ready nodes by this weight starts
     /// long-pole dependencies as early as possible.
     pub fn queue_finished(&mut self) {
-        fn weight<N: Hash + Eq + Clone, E: Hash + Eq + Clone>(
-            key: &N,
+        // Iterative post-order traversal (explicit stack) so very deep
+        // dependency chains cannot overflow the call stack.
+        fn compute_weights<N: Hash + Eq + Clone, E: Hash + Eq + Clone>(
             reverse_dep_map: &HashMap<N, HashMap<E, HashSet<N>>>,
             cost: &HashMap<N, usize>,
-            memo: &mut HashMap<N, usize>,
-            visiting: &mut HashSet<N>,
-        ) -> usize {
-            if let Some(w) = memo.get(key) {
-                return *w;
+        ) -> HashMap<N, usize> {
+            let mut memo: HashMap<N, usize> = HashMap::default();
+            let mut visiting: HashSet<N> = HashSet::default();
+            for start in cost.keys() {
+                if memo.contains_key(start) {
+                    continue;
+                }
+                // Stack of (node, expanded): expanded=false first visit,
+                // true after all dependents have been processed.
+                let mut stack: Vec<(N, bool)> = vec![(start.clone(), false)];
+                while let Some((key, expanded)) = stack.pop() {
+                    if memo.contains_key(&key) {
+                        continue;
+                    }
+                    if expanded {
+                        visiting.remove(&key);
+                        let max_dependent = reverse_dep_map
+                            .get(&key)
+                            .into_iter()
+                            .flat_map(|it| it.values())
+                            .flatten()
+                            .map(|dep| memo[dep])
+                            .max()
+                            .unwrap_or(0);
+                        memo.insert(key.clone(), cost[&key] + max_dependent);
+                    } else {
+                        assert!(visiting.insert(key.clone()), "cycle in DependencyQueue");
+                        stack.push((key.clone(), true));
+                        if let Some(dependents) = reverse_dep_map.get(&key) {
+                            for dep in dependents.values().flatten() {
+                                if !memo.contains_key(dep) {
+                                    stack.push((dep.clone(), false));
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            assert!(visiting.insert(key.clone()), "cycle in DependencyQueue");
-
-            let max_dependent = reverse_dep_map
-                .get(key)
-                .into_iter()
-                .flat_map(|it| it.values())
-                .flatten()
-                .map(|dep| weight(dep, reverse_dep_map, cost, memo, visiting))
-                .max()
-                .unwrap_or(0);
-
-            visiting.remove(key);
-            let w = cost[key] + max_dependent;
-            memo.insert(key.clone(), w);
-            w
+            memo
         }
 
-        let mut memo = HashMap::default();
-        let mut visiting = HashSet::default();
-        for key in self.dep_map.keys() {
-            weight(
-                key,
-                &self.reverse_dep_map,
-                &self.cost,
-                &mut memo,
-                &mut visiting,
-            );
-        }
-        self.priority = memo;
+        self.priority = compute_weights(&self.reverse_dep_map, &self.cost);
     }
 
     /// Dequeues a package that is ready to be built.

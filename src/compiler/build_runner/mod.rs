@@ -108,6 +108,9 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Lazily computed set of unit indices that are early-cutoff
     /// candidates for this build (see `fingerprint::prepare_target`).
     pub early_cutoff_candidates: Option<HashSet<UnitIndex>>,
+
+    /// Memoized `-L` search paths per unit (see `dep_paths_for_args`).
+    pub(super) dep_paths_cache: RefCell<HashMap<Unit, Arc<Vec<PathBuf>>>>,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -152,6 +155,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             lock_manager: Arc::new(LockManager::new()),
             object_storage_outputs: BTreeSet::new(),
             early_cutoff_candidates: None,
+            dep_paths_cache: RefCell::default(),
         })
     }
 
@@ -490,6 +494,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
 
         let files = self.files.as_ref().unwrap();
+        let mut out_dirs = HashSet::default();
         for &kind in self.bcx.all_kinds.iter() {
             let layout = files.layout(kind);
             if let Some(artifact_dir) = layout.artifact_dir() {
@@ -502,7 +507,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     continue;
                 }
                 let out_dir = self.files().out_dir(unit);
-                paths::create_dir_all(&out_dir)?;
+                out_dirs.insert(out_dir.clone());
                 if unit.target.is_dylib() {
                     self.compilation
                         .dylibs_path
@@ -510,6 +515,43 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                         .or_default()
                         .insert(out_dir);
                 }
+            }
+        }
+
+        // Create unit output directories in parallel: on large graphs the
+        // serial O(kinds x units) mkdir/stat loop is measurable startup
+        // latency before any rustc invocation can begin.
+        let out_dirs: Vec<PathBuf> = out_dirs.into_iter().collect();
+        if out_dirs.len() > 1 {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(out_dirs.len());
+            if threads > 1 {
+                let chunk_size = out_dirs.len().div_ceil(threads);
+                std::thread::scope(|scope| -> CargoResult<()> {
+                    let mut handles = Vec::new();
+                    for chunk in out_dirs.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            for dir in chunk {
+                                paths::create_dir_all(dir)?;
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        }));
+                    }
+                    for handle in handles {
+                        handle.join().unwrap()?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for dir in &out_dirs {
+                    paths::create_dir_all(dir)?;
+                }
+            }
+        } else {
+            for dir in &out_dirs {
+                paths::create_dir_all(dir)?;
             }
         }
         Ok(())
@@ -769,13 +811,22 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// metadata file from `dep`.
     pub fn only_requires_rmeta(&self, parent: &Unit, dep: &Unit) -> bool {
         // We're only a candidate for requiring an `rmeta` file if we
-        // ourselves are building an rlib,
+        // ourselves are building an rlib (which does not link upstream
+        // objects, so upstream metadata is sufficient to start).
         !parent.requires_upstream_objects()
             && parent.mode == CompileMode::Build
-            // Our dependency must also be built as an rlib, otherwise the
-            // object code must be useful in some fashion
-            && !dep.requires_upstream_objects()
             && dep.mode == CompileMode::Build
+            // The dep may itself link (dylib/cdylib/staticlib/custom
+            // crate-types): a pure-rlib parent only needs its `.rmeta`,
+            // which rustc emits before linking. Exclude deps whose
+            // *execution* the parent needs up front: proc-macros (loaded
+            // during expansion), custom-build compiles (their run unit
+            // is the real dependency edge), bins, and artifact deps
+            // (consumed as files).
+            && !dep.target.proc_macro()
+            && !dep.target.is_custom_build()
+            && !dep.target.is_bin()
+            && !dep.artifact.is_true()
     }
 
     /// Returns whether when `unit` is built whether it should emit metadata as

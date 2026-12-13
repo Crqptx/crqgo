@@ -124,6 +124,7 @@ mod https;
 mod inheritable_workspace_fields;
 mod install;
 mod install_upgrade;
+mod invariants_fuzz;
 mod jobserver;
 mod lints;
 mod lints_table;
