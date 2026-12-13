@@ -531,7 +531,7 @@ fn skips_shared_storage_on_different_filesystems() {
   = [NOTE] `cargo::unused_dependencies` is set to `warn` by default
 [HELP] consider removing the dependency on `bar`
 [WARNING] `foo` (manifest) generated 1 warning
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();

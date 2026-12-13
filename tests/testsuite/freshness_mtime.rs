@@ -590,7 +590,7 @@ fn bust_patched_dep() {
 [COMPILING] registry1 v0.1.0 ([ROOT]/foo/reg1new)
 [RUNNING] `rustc --crate-name registry1 [..]
 [FRESH] registry2 v0.1.0
-[RUNNING] `rustc --crate-name registry2 --edition=2015 [ROOT]/home/.cargo/registry/src/-[HASH]/registry2-0.1.0/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --diagnostic-width=400 --crate-type lib --emit=dep-info,metadata,link -C embed-bitcode=no -C debuginfo=2 --check-cfg cfg(docsrs,test) --check-cfg "cfg(feature, values())" -C metadata=3e0bda142520e600 -C extra-filename=-d52717d65fd55e8f --out-dir [ROOT]/foo/target/debug/build/registry2/[HASH]/out --extern registry1=[ROOT]/foo/target/debug/build/registry1/[HASH]/out/libregistry1-[HASH].rmeta --cap-lints allow --force-warn=unused_crate_dependencies`
+[RUNNING] `rustc --crate-name registry2 --edition=2015 [ROOT]/home/.cargo/registry/src/-[HASH]/registry2-0.1.0/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --diagnostic-width=400 --crate-type lib --emit=dep-info,metadata,link -C embed-bitcode=no -C debuginfo=2 --check-cfg cfg(docsrs,test) --check-cfg "cfg(feature, values())" -C metadata=219956fc9eea809b -C extra-filename=-b98e56311b30d8c0 --out-dir [ROOT]/foo/target/debug/build/registry2/[HASH]/out --extern registry1=[ROOT]/foo/target/debug/build/registry1/[HASH]/out/libregistry1-[HASH].rmeta --cap-lints allow --force-warn=unused_crate_dependencies`
 [FRESH] foo v0.0.1 ([ROOT]/foo)
 [CUTOFF] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s (1 cut off)

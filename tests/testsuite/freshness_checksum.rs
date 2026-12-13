@@ -68,7 +68,7 @@ fn warn_on_explicit_opt_out() {
         .with_stderr_data(str![[r#"
 [WARNING] ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -827,13 +827,11 @@ fn bust_patched_dep() {
 [DIRTY] registry1 v0.1.0 ([ROOT]/foo/reg1new): file size changed (0 != 11) for `reg1new/src/lib.rs`
 [COMPILING] registry1 v0.1.0 ([ROOT]/foo/reg1new)
 [RUNNING] `rustc --crate-name registry1 [..]
-[DIRTY] registry2 v0.1.0: the dependency `registry1` was rebuilt
-[COMPILING] registry2 v0.1.0
-[RUNNING] `rustc --crate-name registry2 [..]
-[DIRTY] foo v0.0.1 ([ROOT]/foo): the dependency `registry2` was rebuilt
-[COMPILING] foo v0.0.1 ([ROOT]/foo)
-[RUNNING] `rustc --crate-name foo [..]
-[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+[FRESH] registry2 v0.1.0
+[RUNNING] `rustc --crate-name registry2 --edition=2015 [ROOT]/home/.cargo/registry/src/-[HASH]/registry2-0.1.0/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --diagnostic-width=400 --crate-type lib --emit=dep-info,metadata,link -Z embed-metadata=no -C embed-bitcode=no -C debuginfo=line-tables-only --check-cfg cfg(docsrs,test) --check-cfg "cfg(feature, values())" -C metadata=3918c2c2c2f2e4a4 -C extra-filename=-e1c7da9992088a20 --out-dir [ROOT]/foo/target/debug/build/registry2/[HASH]/out --extern registry1=[ROOT]/foo/target/debug/build/registry1/[HASH]/out/libregistry1-[HASH].rmeta --cap-lints allow -Z checksum-hash-algorithm=blake3 --force-warn=unused_crate_dependencies`
+[FRESH] foo v0.0.1 ([ROOT]/foo)
+[CUTOFF] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s (1 cut off)
 
 "#]])
         .run();
@@ -844,9 +842,11 @@ fn bust_patched_dep() {
         .masquerade_as_nightly_cargo(&["checksum-freshness"])
         .with_stderr_data(str![[r#"
 [FRESH] registry1 v0.1.0 ([ROOT]/foo/reg1new)
-[FRESH] registry2 v0.1.0
+[DIRTY] registry2 v0.1.0: info of dependency `registry1` changed
+[RESTORING] registry2 v0.1.0
 [FRESH] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+[CUTOFF] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s (1 restored from cache, 1 cut off)
 
 "#]])
         .run();
