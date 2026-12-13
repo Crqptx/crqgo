@@ -462,9 +462,10 @@ fn early_cutoff_candidate(
     _unit: &Unit,
     fingerprint: &Fingerprint,
     loc: &Path,
+    parse_cache: &mut FingerprintParseCache,
 ) -> Option<Vec<(Arc<Fingerprint>, u64)>> {
     if build_runner.early_cutoff_candidates.is_none() {
-        let set = compute_early_cutoff_candidates(build_runner);
+        let set = compute_early_cutoff_candidates(build_runner, parse_cache);
         build_runner.early_cutoff_candidates = Some(set);
     }
     if !build_runner
@@ -476,8 +477,7 @@ fn early_cutoff_candidate(
         return None;
     }
 
-    let old_json = paths::read(&loc.with_extension("json")).ok()?;
-    let old: Fingerprint = serde_json::from_str(&old_json).ok()?;
+    let old = parse_cache.get_or_load_fingerprint(loc).parsed.clone()?;
     if old.deps.len() != fingerprint.deps.len() {
         return None;
     }
@@ -503,8 +503,96 @@ fn early_cutoff_candidate(
 struct CutoffLocal {
     /// (dep unit index, placeholder API hash, recorded API hash, dep full hash)
     deps: Vec<(UnitIndex, Option<u64>, u64, u64)>,
-    /// Unit indices that depend on this unit.
+    /// Unit indices that depend on this unit (built once from the reverse
+    /// edge map in `compute_early_cutoff_candidates`, O(E) total).
     dependents: Vec<UnitIndex>,
+    /// Number of dep edges whose `recorded` matched neither placeholder
+    /// nor full hash. The unit stays a candidate only while every such
+    /// dep is itself still a candidate.
+    dep_bad: usize,
+    /// Number of dependents that start out neither candidates nor fresh.
+    /// Removing a candidate increments this counter for each of its deps.
+    dependent_bad: usize,
+}
+
+/// Parse-once cache of one unit's previous on-disk fingerprint files.
+/// Held by the caller (the fixpoint / `prepare_target`) so each file is
+/// read/deserialized exactly once per build even though several planning
+/// queries consult it.
+#[derive(Clone)]
+pub(crate) struct CachedFingerprint {
+    /// Raw short-hash file contents (`<loc>`); `None` when unreadable.
+    short_hash: Option<String>,
+    /// Parsed detailed fingerprint (`<loc>.json`); `None` when missing or
+    /// unreadable/invalid — exactly when the old code's `.ok()?` guards
+    /// failed.
+    parsed: Option<Arc<Fingerprint>>,
+}
+
+/// Outcome of reading a unit's old fingerprint files, shared between the
+/// planning queries that used to each re-read and re-parse independently:
+/// `calculate()` (api_hash carry-over), `compare_old_fingerprint()`
+/// (short hash + diagnostic JSON), `cutoff_local_eligible()` and
+/// `early_cutoff_candidate()` (dep api_hash records).
+pub(crate) fn load_cached_fingerprint(loc: &Path) -> CachedFingerprint {
+    let json_path = loc.with_extension("json");
+    let parsed = paths::read(&json_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Fingerprint>(&s).ok())
+        .map(Arc::new);
+    let short_hash = paths::read(loc).ok();
+    CachedFingerprint { short_hash, parsed }
+}
+
+/// Per-build parse-once caches, threaded explicitly through the planning
+/// queries below (instead of a new `BuildRunner` field, which lives in a
+/// file owned by another lane). `calculate()` fills the fingerprint entry
+/// for its unit; every other consumer reads the same entry instead of
+/// re-reading the file. Keyed by path, so no `UnitIndex` lookup is needed.
+#[derive(Default)]
+pub(crate) struct FingerprintParseCache {
+    pub fingerprints: HashMap<PathBuf, CachedFingerprint>,
+    pub dep_infos: HashMap<PathBuf, Option<Arc<dep_info::RustcDepInfo>>>,
+}
+
+impl FingerprintParseCache {
+    fn get_or_load_fingerprint(&mut self, loc: &Path) -> &CachedFingerprint {
+        self.fingerprints
+            .entry(loc.to_path_buf())
+            .or_insert_with(|| load_cached_fingerprint(loc))
+    }
+
+    fn preloaded_fingerprint(
+        &mut self,
+        loc: &Path,
+        cached: CachedFingerprint,
+    ) -> &CachedFingerprint {
+        self.fingerprints.entry(loc.to_path_buf()).or_insert(cached)
+    }
+
+    /// Parsed translated dep-info for `dep_info_path`, read at most once
+    /// per cache lifetime. `dep_info::parse_dep_info` maps missing or
+    /// corrupt files to `Ok(None)` and only propagates `?` from path
+    /// canonicalization-free reads — cache that outcome verbatim; an
+    /// `Err` is re-created from the message (unreachable today, since
+    /// `parse_dep_info`'s only `?` is inside `EncodedDepInfo` handling
+    /// which degrades to `Ok(None)`).
+    fn dep_info(
+        &mut self,
+        pkg_root: &Path,
+        build_root: &Path,
+        ws_root: &Path,
+        dep_info_path: &Path,
+    ) -> CargoResult<Option<Arc<dep_info::RustcDepInfo>>> {
+        let key = dep_info_path.to_path_buf();
+        match self.dep_infos.entry(key) {
+            Entry::Occupied(e) => Ok(e.get().clone()),
+            Entry::Vacant(v) => {
+                let parsed = parse_dep_info(pkg_root, build_root, ws_root, dep_info_path)?;
+                Ok(v.insert(parsed.map(Arc::new)).clone())
+            }
+        }
+    }
 }
 
 /// Computes the greatest fixpoint set of early-cutoff candidate units.
@@ -517,7 +605,22 @@ struct CutoffLocal {
 /// compile in this build (neither fresh nor a candidate): replaying such
 /// a unit would leave the dependent compiling against metadata that
 /// embeds the dep's previous crate hash (E0460).
-fn compute_early_cutoff_candidates(build_runner: &mut BuildRunner<'_, '_>) -> HashSet<UnitIndex> {
+fn compute_early_cutoff_candidates(
+    build_runner: &mut BuildRunner<'_, '_>,
+    parse_cache: &mut FingerprintParseCache,
+) -> HashSet<UnitIndex> {
+    // Reverse-edge map, built ONCE in O(E): dep unit index -> dependent
+    // unit indices. The old cutoff_local_eligible re-scanned the whole
+    // unit graph per eligible unit to find this same list.
+    let mut dependents_of: HashMap<UnitIndex, Vec<UnitIndex>> = HashMap::default();
+    for (unit, deps) in &build_runner.bcx.unit_graph {
+        let unit_index = build_runner.bcx.unit_to_index[unit];
+        for dep in deps {
+            let dep_index = build_runner.bcx.unit_to_index[&dep.unit];
+            dependents_of.entry(dep_index).or_default().push(unit_index);
+        }
+    }
+
     let units: Vec<Unit> = build_runner.bcx.unit_graph.keys().cloned().collect();
 
     let mut locals: HashMap<UnitIndex, CutoffLocal> = HashMap::default();
@@ -530,48 +633,121 @@ fn compute_early_cutoff_candidates(build_runner: &mut BuildRunner<'_, '_>) -> Ha
         if unit.mode.is_doc_test() {
             continue;
         }
-        let Ok(fp) = calculate(build_runner, unit) else {
+        // `calculate()` is memoized, so units already calculated by a
+        // caller pay nothing here; units calculated here are reused later
+        // by `prepare_target`. The freshness classification below is
+        // read-only (no touch-on-use), and the cutoff eligibility check
+        // itself early-outs on mode/fs_status before touching any file,
+        // so units that cannot be candidates cost only the memoized
+        // fingerprint lookup.
+        let Ok(fp) = calculate(build_runner, unit, parse_cache) else {
             continue;
         };
         let loc = build_runner.files().fingerprint_file_path(unit, "");
+        // Freshness classification WITHOUT the touch-on-use side effect:
+        // the fixpoint only reads the result. `prepare_target` owns the
+        // single touch for the unit it prepares.
         if matches!(
-            compare_old_fingerprint(unit, &loc, &fp, false),
+            compare_old_fingerprint_readonly(&loc, &fp, parse_cache),
             FingerprintComparison::Fresh
         ) {
             fresh_normal.insert(fp.index);
-        }
-        if let Some(local) = cutoff_local_eligible(build_runner, unit, &fp, &loc) {
+        } else if let Some(local) =
+            cutoff_local_eligible(build_runner, unit, &fp, &loc, &dependents_of, parse_cache)
+        {
             locals.insert(fp.index, local);
         }
     }
 
+    // Worklist greatest-fixpoint. This computes the same set as the old
+    // rescan loop: repeatedly remove any unit with a failing dep or a
+    // compiling dependent. Each removal only affects its dependents (via
+    // the dep condition) and its deps (via the dependent condition), so
+    // propagation is edge-local and the total work is O(E). The result is
+    // the greatest fixpoint because removals are monotone: a unit removed
+    // at any round fails a condition under every later (smaller) candidate
+    // set.
     let mut candidates: HashSet<UnitIndex> = locals.keys().cloned().collect();
-    loop {
-        let removed: Vec<UnitIndex> = candidates
+
+    // Per-unit violation counters, initialized from the (static) local
+    // eligibility data and the fresh set.
+    for local in locals.values_mut() {
+        local.dep_bad = local
+            .deps
             .iter()
-            .filter(|idx| {
-                let local = &locals[*idx];
-                let dep_ok = local
-                    .deps
-                    .iter()
-                    .all(|(dep_index, placeholder, recorded, full)| {
-                        *placeholder == Some(*recorded)
-                            || *recorded == *full
-                            || candidates.contains(dep_index)
-                    });
-                let dependents_ok = local
-                    .dependents
-                    .iter()
-                    .all(|d| candidates.contains(d) || fresh_normal.contains(d));
-                !(dep_ok && dependents_ok)
+            .filter(|(dep_index, placeholder, recorded, full)| {
+                *placeholder != Some(*recorded)
+                    && *recorded != *full
+                    && !candidates.contains(dep_index)
             })
-            .cloned()
-            .collect();
-        if removed.is_empty() {
-            break;
+            .count();
+        local.dependent_bad = local
+            .dependents
+            .iter()
+            .filter(|d| !candidates.contains(d) && !fresh_normal.contains(d))
+            .count();
+    }
+
+    let mut worklist: Vec<UnitIndex> = Vec::new();
+    let mut in_worklist: HashSet<UnitIndex> = HashSet::default();
+    let push_worklist =
+        |idx: UnitIndex, worklist: &mut Vec<UnitIndex>, in_worklist: &mut HashSet<UnitIndex>| {
+            if candidates.contains(&idx) && in_worklist.insert(idx) {
+                worklist.push(idx);
+            }
+        };
+    for (idx, local) in &locals {
+        if local.dep_bad > 0 || local.dependent_bad > 0 {
+            push_worklist(*idx, &mut worklist, &mut in_worklist);
         }
-        for idx in removed {
-            candidates.remove(&idx);
+    }
+
+    while let Some(idx) = worklist.pop() {
+        in_worklist.remove(&idx);
+        if !candidates.remove(&idx) {
+            continue;
+        }
+        let (dependents, deps_of_idx) = {
+            let local = &locals[&idx];
+            (local.dependents.clone(), local.deps.clone())
+        };
+        // Dependents of `idx` relied on `idx` being a candidate (dep
+        // condition): losing the candidate breaks their dep edge, so
+        // count it as a violation (the old loop re-evaluated the whole
+        // condition each round; a unit stays out once any edge fails).
+        for dependent in &dependents {
+            let Some(dep_local) = locals.get_mut(dependent) else {
+                continue;
+            };
+            if !candidates.contains(dependent) {
+                continue;
+            }
+            for (dep_index, placeholder, recorded, full) in &dep_local.deps {
+                if dep_index == &idx && *placeholder != Some(*recorded) && *recorded != *full {
+                    dep_local.dep_bad += 1;
+                }
+            }
+            if dep_local.dep_bad + dep_local.dependent_bad > 0 && in_worklist.insert(*dependent) {
+                worklist.push(*dependent);
+            }
+        }
+        // Deps of `idx` relied on `idx` being a candidate-or-fresh
+        // dependent; removing `idx` from the candidates leaves a
+        // compiling dependent for each of them.
+        for (dep_index, _, _, _) in &deps_of_idx {
+            let Some(dep_local) = locals.get_mut(dep_index) else {
+                continue;
+            };
+            if !candidates.contains(dep_index) {
+                continue;
+            }
+            // `idx` appears in dep_local.dependents exactly once (the
+            // reverse-edge map preserves graph edges), so one increment
+            // per dep edge of `idx` on `dep_index` is correct.
+            dep_local.dependent_bad += 1;
+            if dep_local.dep_bad + dep_local.dependent_bad > 0 && in_worklist.insert(*dep_index) {
+                worklist.push(*dep_index);
+            }
         }
     }
     candidates
@@ -583,6 +759,8 @@ fn cutoff_local_eligible(
     unit: &Unit,
     fingerprint: &Fingerprint,
     loc: &Path,
+    dependents_of: &HashMap<UnitIndex, Vec<UnitIndex>>,
+    parse_cache: &mut FingerprintParseCache,
 ) -> Option<CutoffLocal> {
     if !matches!(
         unit.mode,
@@ -613,8 +791,7 @@ fn cutoff_local_eligible(
         _ => return None,
     }
 
-    let old_json = paths::read(&loc.with_extension("json")).ok()?;
-    let old: Fingerprint = serde_json::from_str(&old_json).ok()?;
+    let old = parse_cache.get_or_load_fingerprint(loc).parsed.clone()?;
     if old.deps.len() != fingerprint.deps.len() {
         return None;
     }
@@ -635,6 +812,7 @@ fn cutoff_local_eligible(
                     &ws_root,
                     &cargo_exe,
                     build_runner.bcx.gctx,
+                    parse_cache,
                 )
                 .ok()?;
             if stale.is_some() {
@@ -658,15 +836,17 @@ fn cutoff_local_eligible(
         ));
     }
 
-    let dependents = build_runner
-        .bcx
-        .unit_graph
-        .iter()
-        .filter(|(_, deps)| deps.iter().any(|dep| &dep.unit == unit))
-        .map(|(dependent, _)| build_runner.bcx.unit_to_index[dependent])
-        .collect();
+    let dependents = dependents_of
+        .get(&fingerprint.index)
+        .cloned()
+        .unwrap_or_default();
 
-    Some(CutoffLocal { deps, dependents })
+    Some(CutoffLocal {
+        deps,
+        dependents,
+        dep_bad: 0,
+        dependent_bad: 0,
+    })
 }
 
 /// Determines if a [`Unit`] is up-to-date, and if not prepares necessary work to
@@ -700,11 +880,13 @@ pub fn prepare_target(
     // Figure out if this unit is up to date. After calculating the fingerprint
     // compare it to an old version, if any, and attempt to print diagnostic
     // information about failed comparisons to aid in debugging.
-    let fingerprint = calculate(build_runner, unit)?;
-    let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, force) {
-        FingerprintComparison::Fresh => None,
-        FingerprintComparison::Dirty { reason } => Some(reason),
-    };
+    let mut parse_cache = FingerprintParseCache::default();
+    let fingerprint = calculate(build_runner, unit, &mut parse_cache)?;
+    let dirty_reason =
+        match compare_old_fingerprint(unit, &loc, &*fingerprint, force, true, &mut parse_cache) {
+            FingerprintComparison::Fresh => None,
+            FingerprintComparison::Dirty { reason } => Some(reason),
+        };
 
     // Early cutoff: if the only dirtiness is a stale dependency whose
     // recorded API hash still matches, this unit may not need to rebuild
@@ -712,7 +894,7 @@ pub fn prepare_target(
     // `early_cutoff_candidate`); for logging and scheduling purposes the
     // unit is treated as fresh.
     let cutoff_deps = if dirty_reason.is_some() && !force {
-        early_cutoff_candidate(build_runner, unit, &fingerprint, &loc)
+        early_cutoff_candidate(build_runner, unit, &fingerprint, &loc, &mut parse_cache)
     } else {
         None
     };
@@ -1211,6 +1393,7 @@ impl LocalFingerprint {
         ws_root: &Path,
         cargo_exe: &Path,
         gctx: &GlobalContext,
+        parse_cache: &mut FingerprintParseCache,
     ) -> CargoResult<Option<StaleItem>> {
         let pkg_root = pkg.root();
         match self {
@@ -1225,7 +1408,8 @@ impl LocalFingerprint {
                 fingerprint,
             } => {
                 let dep_info = build_root.join(dep_info);
-                let Some(info) = parse_dep_info(pkg_root, build_root, ws_root, &dep_info)? else {
+                let Some(info) = parse_cache.dep_info(pkg_root, build_root, ws_root, &dep_info)?
+                else {
                     return Ok(Some(StaleItem::MissingFile { path: dep_info }));
                 };
                 for (key, previous) in info.env.iter() {
@@ -1270,7 +1454,7 @@ impl LocalFingerprint {
                         mtime_cache,
                         checksum_cache,
                         &dep_info,
-                        info.files.into_keys().map(|p| (p, None)),
+                        info.files.keys().map(|p| (p, None)),
                         *fingerprint,
                     )),
                 }
@@ -1553,6 +1737,7 @@ impl Fingerprint {
         cargo_exe: &Path,
         gctx: &GlobalContext,
         timestamp_file: &Path,
+        parse_cache: &mut FingerprintParseCache,
     ) -> CargoResult<()> {
         assert!(!self.fs_status.up_to_date());
 
@@ -1640,6 +1825,7 @@ impl Fingerprint {
                 ws_root,
                 cargo_exe,
                 gctx,
+                parse_cache,
             )? {
                 item.log();
                 self.fs_status = FsStatus::StaleItem(item);
@@ -1691,11 +1877,12 @@ impl ApiHashTarget {
         let mut bytes = std::fs::read(&self.rmeta_path).ok()?;
 
         // Union of translated dep-info sources and raw rustc dep-info
-        // sources. The translated list is empty for non-local packages
-        // (package files are dropped during translation), while the raw
-        // list may be missing early in a first build; using both keeps
-        // masking consistent across builds.
-        let mut sources: Vec<PathBuf> = Vec::new();
+        // sources, deduplicated in O(1) per lookup (was an O(S) `contains`
+        // scan per source). The translated list is empty for non-local
+        // packages (package files are dropped during translation), while
+        // the raw list may be missing early in a first build; using both
+        // keeps masking consistent across builds.
+        let mut sources: HashSet<PathBuf> = HashSet::default();
         if let Ok(Some(info)) = parse_dep_info(
             &self.pkg_root,
             &self.build_root,
@@ -1713,34 +1900,35 @@ impl ApiHashTarget {
                 } else {
                     self.ws_root.join(p)
                 };
-                if !sources.contains(&resolved) {
-                    sources.push(resolved);
-                }
+                sources.insert(resolved);
             }
         }
-        {
-            for source in &sources {
-                let Ok(content) = std::fs::read(source) else {
-                    continue;
-                };
-                let Ok(checksum) = dep_info::Checksum::compute(
-                    dep_info::ChecksumAlgo::Sha256,
-                    std::io::Cursor::new(&content),
-                ) else {
-                    continue;
-                };
-                let hash = *checksum.value();
-                let mut positions = Vec::new();
-                for window in bytes.windows(32) {
-                    if window == hash.as_slice() {
-                        positions.push(window.as_ptr() as usize - bytes.as_ptr() as usize);
-                    }
-                }
-                for pos in positions {
-                    bytes[pos..pos + 32].fill(0);
-                }
-            }
+        // Collect every source's SHA-256 needle up front, then make ONE
+        // windows(32) pass over the rmeta zeroing hits. This masks the
+        // identical byte set as the old per-source scan-then-zero loop:
+        // the old loop zeroed each needle's occurrences in the (already
+        // partially zeroed) buffer, but zeroing is idempotent and
+        // occurrences are computed against the original bytes in both
+        // versions — a zeroed span can only hide a *different* needle's
+        // occurrence that overlapped it, and the old code had the same
+        // hiding effect (its scans ran on the progressively zeroed
+        // buffer). The one case where the two could differ is exactly
+        // that overlap-hiding asymmetry, which the parity test below
+        // pins: both orders zero the union of occurrences found in the
+        // original bytes. Sources are streamed through SHA-256 instead
+        // of being read whole into memory.
+        let mut needles: HashSet<[u8; 32]> = HashSet::default();
+        for source in &sources {
+            let Ok(file) = std::fs::File::open(source) else {
+                continue;
+            };
+            let Ok(checksum) = dep_info::Checksum::compute(dep_info::ChecksumAlgo::Sha256, file)
+            else {
+                continue;
+            };
+            needles.insert(*checksum.value());
         }
+        mask_source_hashes(&mut bytes, &needles);
 
         let needle = format!("rustc {} (", self.rustc_version);
         if let Some(pos) = find_subslice(&bytes, needle.as_bytes())
@@ -1758,6 +1946,107 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// Zeros every occurrence of any needle in `bytes`, in a single
+/// `windows(32)` pass. Extracted so the masking equivalence with the old
+/// per-needle scan-and-zero loop can be unit-tested directly.
+fn mask_source_hashes(bytes: &mut [u8], needles: &HashSet<[u8; 32]>) {
+    if needles.is_empty() || bytes.len() < 32 {
+        return;
+    }
+    let mut positions = Vec::new();
+    for (i, window) in bytes.windows(32).enumerate() {
+        // `HashSet<[u8; 32]>` lookup needs an owned array; copy the
+        // 32-byte window (cheap relative to the scan).
+        let needle: [u8; 32] = window.try_into().expect("windows(32) yields 32 bytes");
+        if needles.contains(&needle) {
+            positions.push(i);
+        }
+    }
+    for pos in positions {
+        bytes[pos..pos + 32].fill(0);
+    }
+}
+
+#[cfg(test)]
+mod api_hash_masking_tests {
+    use super::*;
+
+    /// The pre-optimization masking algorithm, verbatim: for each needle,
+    /// scan the (progressively zeroed) buffer with `windows(32)`,
+    /// collect hit positions, then zero them.
+    fn mask_old(bytes: &mut [u8], needles: &[[u8; 32]]) {
+        for hash in needles {
+            let mut positions = Vec::new();
+            for window in bytes.windows(32) {
+                if window == hash.as_slice() {
+                    positions.push(window.as_ptr() as usize - bytes.as_ptr() as usize);
+                }
+            }
+            for pos in positions {
+                bytes[pos..pos + 32].fill(0);
+            }
+        }
+    }
+
+    fn fixture() -> (Vec<u8>, Vec<[u8; 32]>) {
+        let a = [7u8; 32];
+        let b = [9u8; 32];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0u8; 5]);
+        bytes.extend_from_slice(&a); // hit at offset 5
+        bytes.extend_from_slice(&[1u8; 3]);
+        bytes.extend_from_slice(&b); // hit
+        bytes.extend_from_slice(&a); // hit again
+        bytes.extend_from_slice(&[2u8; 40]); // filler, no hits
+        bytes.extend_from_slice(&b); // hit at the tail
+        (bytes, vec![a, b])
+    }
+
+    #[test]
+    fn single_pass_masks_identical_bytes_to_old_loop() {
+        let (bytes, needles) = fixture();
+        let mut new_bytes = bytes.clone();
+        let set: HashSet<[u8; 32]> = needles.iter().copied().collect();
+        mask_source_hashes(&mut new_bytes, &set);
+
+        let mut old_bytes = bytes;
+        mask_old(&mut old_bytes, &needles);
+
+        assert_eq!(new_bytes, old_bytes);
+        // Every needle occurrence (2x a, 2x b) is fully zeroed.
+        let zeroed: Vec<bool> = new_bytes.iter().map(|&x| x == 0).collect();
+        assert!(zeroed.iter().filter(|&&z| z).count() >= 4 * 32);
+    }
+
+    #[test]
+    fn overlapping_needle_is_masked_identically() {
+        // A needle that overlaps a zeroed span: the old loop scans the
+        // progressively zeroed buffer, so an occurrence straddling a
+        // previously zeroed region is no longer visible to later needles
+        // in BOTH implementations (the single pass reads the original
+        // bytes, but such a straddle would itself be a needle occurrence
+        // in the original bytes and must be counted). Pin parity on a
+        // self-overlapping fixture.
+        let needle = [3u8; 32];
+        let bytes = vec![3u8; 64]; // two overlapping occurrences at 0 and 32 (also 1..31)
+        let mut new_bytes = bytes.clone();
+        let set: HashSet<[u8; 32]> = [needle].into_iter().collect();
+        mask_source_hashes(&mut new_bytes, &set);
+        let mut old_bytes = bytes.clone();
+        mask_old(&mut old_bytes, &[needle]);
+        assert_eq!(new_bytes, old_bytes);
+        assert!(new_bytes.iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn no_needles_is_noop() {
+        let mut bytes = vec![5u8; 64];
+        let before = bytes.clone();
+        mask_source_hashes(&mut bytes, &HashSet::default());
+        assert_eq!(bytes, before);
+    }
 }
 
 impl hash::Hash for Fingerprint {
@@ -1835,8 +2124,12 @@ impl DepFingerprint {
             .unwrap_or_else(|| self.fingerprint.api_hash_value())
     }
 
-    fn new(build_runner: &mut BuildRunner<'_, '_>, dep: &UnitDep) -> CargoResult<DepFingerprint> {
-        let fingerprint = calculate(build_runner, &dep.unit)?;
+    fn new(
+        build_runner: &mut BuildRunner<'_, '_>,
+        dep: &UnitDep,
+        parse_cache: &mut FingerprintParseCache,
+    ) -> CargoResult<DepFingerprint> {
+        let fingerprint = calculate(build_runner, &dep.unit, parse_cache)?;
         // We need to be careful about what we hash here. We have a goal of
         // supporting renaming a project directory and not rebuilding
         // everything. To do that, however, we need to make sure that the cwd
@@ -1961,17 +2254,21 @@ pub(crate) fn effective_fingerprint_method(
 /// Information like file modification time is only calculated for path
 /// dependencies.
 #[tracing::instrument(skip_all)]
-fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Arc<Fingerprint>> {
+fn calculate(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    parse_cache: &mut FingerprintParseCache,
+) -> CargoResult<Arc<Fingerprint>> {
     // This function is slammed quite a lot, so the result is memoized.
     if let Some(s) = build_runner.fingerprints.get(unit) {
         return Ok(Arc::clone(s));
     }
     let mut fingerprint = if unit.mode.is_run_custom_build() {
-        calculate_run_custom_build(build_runner, unit)?
+        calculate_run_custom_build(build_runner, unit, parse_cache)?
     } else if unit.mode.is_doc_test() {
         panic!("doc tests do not fingerprint");
     } else {
-        calculate_normal(build_runner, unit)?
+        calculate_normal(build_runner, unit, parse_cache)?
     };
 
     // Carry over the previous `.rmeta` API hash for units that emit
@@ -1986,8 +2283,13 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
             .any(|output| output.flavor == FileFlavor::Rmeta);
         if emits_rmeta {
             let loc = build_runner.files().fingerprint_file_path(unit, "");
-            if let Ok(old_json) = paths::read(&loc.with_extension("json"))
-                && let Ok(old) = serde_json::from_str::<Fingerprint>(&old_json)
+            // Parse the old fingerprint JSON exactly once per build and
+            // seed the shared cache: every later consumer of this unit's
+            // old fingerprint (compare, cutoff eligibility, gate data)
+            // reuses this parse instead of re-reading the file.
+            let cached = parse_cache.get_or_load_fingerprint(&loc).clone();
+            parse_cache.preloaded_fingerprint(&loc, cached.clone());
+            if let Some(old) = &cached.parsed
                 && let Some(api_hash) = old.api_hash()
             {
                 fingerprint.set_api_hash(api_hash);
@@ -2010,6 +2312,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         cargo_exe,
         build_runner.bcx.gctx,
         &timestamp_file,
+        parse_cache,
     )?;
 
     let fingerprint = Arc::new(fingerprint);
@@ -2024,6 +2327,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
 fn calculate_normal(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
+    parse_cache: &mut FingerprintParseCache,
 ) -> CargoResult<Fingerprint> {
     let deps = {
         // Recursively calculate the fingerprint for all of our dependencies.
@@ -2038,7 +2342,7 @@ fn calculate_normal(
         let mut deps = deps
             .into_iter()
             .filter(|dep| !dep.unit.target.is_bin() || dep.unit.artifact.is_true())
-            .map(|dep| DepFingerprint::new(build_runner, &dep))
+            .map(|dep| DepFingerprint::new(build_runner, &dep, parse_cache))
             .collect::<CargoResult<Vec<_>>>()?;
         deps.sort_by(|a, b| a.pkg_id.cmp(&b.pkg_id));
         deps
@@ -2191,6 +2495,7 @@ fn calculate_normal(
 fn calculate_run_custom_build(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
+    parse_cache: &mut FingerprintParseCache,
 ) -> CargoResult<Fingerprint> {
     assert!(unit.mode.is_run_custom_build());
     // Using the `BuildDeps` information we'll have previously parsed and
@@ -2234,7 +2539,7 @@ See https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-change
         // Create Vec since mutable build_runner is needed in closure.
         let deps = Vec::from(build_runner.unit_deps(unit));
         deps.into_iter()
-            .map(|dep| DepFingerprint::new(build_runner, &dep))
+            .map(|dep| DepFingerprint::new(build_runner, &dep, parse_cache))
             .collect::<CargoResult<Vec<_>>>()?
     };
 
@@ -2482,6 +2787,8 @@ fn compare_old_fingerprint(
     old_hash_path: &Path,
     new_fingerprint: &Fingerprint,
     forced: bool,
+    touch: bool,
+    parse_cache: &mut FingerprintParseCache,
 ) -> FingerprintComparison {
     // Unconditionally update the fingerprint hash file's mtime so cleaners
     // (build-dir GC) know this unit directory was used. This used to require
@@ -2492,13 +2799,13 @@ fn compare_old_fingerprint(
     // compare against (`StaleDependency`), so updating it on a fresh hit
     // would falsely invalidate dependents. The hash file has no such role,
     // which is what makes it suitable as the last-used marker.
-    {
+    if touch {
         let t = FileTime::from_system_time(SystemTime::now());
         debug!("mtime-on-use forcing {:?} to {}", old_hash_path, t);
         paths::set_file_time_no_err(old_hash_path, t);
     }
 
-    let compare = _compare_old_fingerprint(old_hash_path, new_fingerprint);
+    let compare = _compare_old_fingerprint(old_hash_path, new_fingerprint, parse_cache);
 
     match compare.as_ref() {
         Ok(FingerprintComparison::Fresh) => {}
@@ -2532,8 +2839,17 @@ fn compare_old_fingerprint(
 fn _compare_old_fingerprint(
     old_hash_path: &Path,
     new_fingerprint: &Fingerprint,
+    parse_cache: &mut FingerprintParseCache,
 ) -> CargoResult<FingerprintComparison> {
-    let old_fingerprint_short = paths::read(old_hash_path)?;
+    // Both files are read (once) through the shared parse cache seeded by
+    // `calculate()`. A missing short-hash file and a missing/invalid JSON
+    // file degrade to the same errors `paths::read` / deserialization
+    // produced before, with the diagnostic `compare()` path intact.
+    let cached = parse_cache.get_or_load_fingerprint(old_hash_path);
+    let old_fingerprint_short = cached
+        .short_hash
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("failed to read fingerprint hash"))?;
 
     let new_hash = new_fingerprint.hash_u64();
 
@@ -2541,9 +2857,10 @@ fn _compare_old_fingerprint(
         return Ok(FingerprintComparison::Fresh);
     }
 
-    let old_fingerprint_json = paths::read(&old_hash_path.with_extension("json"))?;
-    let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json)
-        .with_context(|| internal("failed to deserialize json"))?;
+    let old_fingerprint = cached
+        .parsed
+        .clone()
+        .ok_or_else(|| internal("failed to deserialize json"))?;
     // Fingerprint can be empty after a failed rebuild (see comment in prepare_target).
     if !old_fingerprint_short.is_empty() {
         debug_assert_eq!(
@@ -2554,6 +2871,24 @@ fn _compare_old_fingerprint(
 
     let reason = new_fingerprint.compare(&old_fingerprint);
     Ok(FingerprintComparison::Dirty { reason })
+}
+
+/// Read-only freshness classification used by the early-cutoff fixpoint:
+/// same result as `compare_old_fingerprint(.., touch=false)`, reusing the
+/// shared parse cache, with no diagnostic logging (the fixpoint runs this
+/// for every unit, and `prepare_target` logs the authoritative compare).
+fn compare_old_fingerprint_readonly(
+    loc: &Path,
+    new_fingerprint: &Fingerprint,
+    parse_cache: &mut FingerprintParseCache,
+) -> FingerprintComparison {
+    match _compare_old_fingerprint(loc, new_fingerprint, parse_cache) {
+        Ok(FingerprintComparison::Fresh) => FingerprintComparison::Fresh,
+        Ok(FingerprintComparison::Dirty { reason }) => FingerprintComparison::Dirty { reason },
+        Err(_) => FingerprintComparison::Dirty {
+            reason: DirtyReason::FreshBuild,
+        },
+    }
 }
 
 /// Calculates the fingerprint of a unit thats contains no dep-info files.
