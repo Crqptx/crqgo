@@ -1084,8 +1084,8 @@ fn allow_artifact_and_non_artifact_dependency_to_same_crate() {
         .masquerade_as_nightly_cargo(&["bindeps"])
         .with_stderr_data(str![[r#"
 [LOCKING] 1 package to highest compatible version
-[COMPILING] bar v0.5.0 ([ROOT]/foo/bar)
 [COMPILING] foo v0.0.0 ([ROOT]/foo)
+[COMPILING] bar v0.5.0 ([ROOT]/foo/bar)
 [FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
@@ -1945,8 +1945,8 @@ fn allow_artifact_and_non_artifact_dependency_to_same_crate_if_these_are_not_the
         .masquerade_as_nightly_cargo(&["bindeps"])
         .with_stderr_data(str![[r#"
 [LOCKING] 1 package to highest compatible version
-[COMPILING] bar v0.0.1 ([ROOT]/foo/bar)
 [COMPILING] foo v0.0.0 ([ROOT]/foo)
+[COMPILING] bar v0.0.1 ([ROOT]/foo/bar)
 [FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
@@ -2246,8 +2246,8 @@ fn env_vars_and_build_products_for_various_build_targets() {
         .masquerade_as_nightly_cargo(&["bindeps"])
         .with_stderr_data(str![[r#"
 [LOCKING] 1 package to highest compatible version
-[COMPILING] bar v0.5.0 ([ROOT]/foo/bar)
 [COMPILING] foo v0.0.0 ([ROOT]/foo)
+[COMPILING] bar v0.5.0 ([ROOT]/foo/bar)
 [FINISHED] `test` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 [RUNNING] unittests src/lib.rs (target/debug/build/foo/[HASH]/out/foo-[HASH][EXE])
 [RUNNING] tests/main.rs (target/debug/build/foo/[HASH]/out/main-[HASH][EXE])

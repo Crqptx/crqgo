@@ -208,7 +208,15 @@ struct DrainState<'gctx> {
     /// The list of jobs that we have not yet started executing, but have
     /// retrieved from the `queue`. We eagerly pull jobs off the main queue to
     /// allow us to request jobserver tokens pretty early.
-    pending_queue: Vec<(Unit, Job, usize)>,
+    ///
+    /// Invariant: sorted ascending by priority `(dirty, weight, tiebreak)`,
+    /// so the BACK is the highest-priority pending job and spawning pops
+    /// from the back. The ready heap in `DependencyQueue` pops descending
+    /// (greatest first), so each drained batch is re-sorted on insert into
+    /// the pending queue (see `spawn_work_if_possible`); leftover jobs from
+    /// a token-limited drain keep their sorted position relative to a
+    /// later batch, so spawn order is always global priority order.
+    pending_queue: Vec<(Unit, Job, (bool, usize, usize))>,
     print: DiagnosticPrinter<'gctx>,
 
     /// How many jobs we've finished
@@ -560,8 +568,31 @@ impl<'gctx> JobQueue<'gctx> {
             }
         }
 
-        self.queue
-            .queue(unit.clone(), job, queue_deps, unit_cost(unit));
+        // Freshness tier: a dirty job does real work (typically a rustc
+        // invocation), while a fresh job is a near-noop. Keying the queue
+        // by (dirty, weight, tiebreak) ensures a dirty-ready job is never
+        // starved behind a fresh-ready one with a larger static cost
+        // (e.g. a 1000-cost fresh build-script run vs a 300-cost dirty
+        // lib on the critical path). Early-cutoff gate jobs are constructed
+        // fresh but compile for real on an API-hash miss, so they tier as
+        // dirty too. The tiebreak is the unit's index, lower first — a
+        // deterministic replacement for the old hash-iteration-dependent
+        // order among equal weights.
+        let dirty = !job.freshness().is_fresh() || job.has_early_cutoff();
+        let tiebreak = build_runner
+            .bcx
+            .unit_to_index
+            .get(unit)
+            .map(|index| index.0 as usize)
+            .unwrap_or(usize::MAX);
+        self.queue.queue(
+            unit.clone(),
+            job,
+            queue_deps,
+            unit_cost(unit),
+            dirty,
+            tiebreak,
+        );
         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;
         Ok(())
     }
@@ -658,11 +689,13 @@ impl<'gctx> DrainState<'gctx> {
         // start requesting job tokens. Each job after the first needs to
         // request a token.
         while let Some((unit, job, priority)) = self.queue.dequeue() {
-            // We want to keep the pieces of work in the `pending_queue` sorted
-            // by their priorities, and insert the current job at its correctly
-            // sorted position: following the lower priority jobs, and the ones
-            // with the same priority (since they were dequeued before the
-            // current one, we also keep that relation).
+            // `dequeue` pops the ready heap greatest-first (dirty tier, then
+            // critical-path weight, then tiebreak), i.e. DESCENDING. Insert
+            // each job at its sorted position so `pending_queue` stays
+            // ASCENDING with the highest-priority job at the back, ready to
+            // `pop()`. This is the same sorted insert the pre-heap code used;
+            // the heap removed the O(V) scan per dequeue, and this insert is
+            // O(P) per job over the small ready window P, not the full graph.
             let idx = self
                 .pending_queue
                 .partition_point(|&(_, _, p)| p <= priority);
@@ -675,9 +708,11 @@ impl<'gctx> DrainState<'gctx> {
         // Now that we've learned of all possible work that we can execute
         // try to spawn it so long as we've got a jobserver token which says
         // we're able to perform some parallel work.
-        // The `pending_queue` is sorted in ascending priority order, and we
-        // remove items from its end to schedule the highest priority items
-        // sooner.
+        // Invariant (see the insert above): `pending_queue` is sorted
+        // ascending by priority (dirty tier, weight, tiebreak), so removing
+        // from the back spawns the highest-priority pending job first —
+        // including leftovers from a previous token-limited drain, which
+        // keep their sorted position relative to newly-ready work.
         while self.has_extra_tokens() && !self.pending_queue.is_empty() {
             let (unit, job, _) = self.pending_queue.pop().unwrap();
             *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
@@ -1512,5 +1547,85 @@ impl ErrorsDuringDrain {
             1 => Some(format_err!("1 job failed")),
             n => Some(format_err!("{} jobs failed", n)),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::DependencyQueue;
+
+    /// Simulates `DrainState::spawn_work_if_possible`: drain the ready heap
+    /// into the pending queue with the production sorted insert, then spawn
+    /// (pop from the back) up to `tokens` jobs. Asserts spawn order equals
+    /// dequeue priority order (dirty tier, weight desc, tiebreak asc) —
+    /// across a token-limited partial drain whose leftover pending work
+    /// must retain priority against newly-ready higher-priority work.
+    ///
+    /// The pre-fix composition (plain `push` + `pop`) spawned the batch in
+    /// REVERSE priority order and left lower-priority leftovers ahead of
+    /// newly-ready higher-priority jobs; this test fails on that code.
+    #[test]
+    fn pending_queue_spawn_order_matches_dequeue_priority() {
+        // Keys 1..=5 are initially ready; 6 depends on 1 and becomes ready
+        // only after 1 finishes (simulated between drains).
+        let mut q: DependencyQueue<i32, (), ()> = DependencyQueue::new();
+        // 1: dirty lib (weight 300+1 via 6), 2: dirty proc-macro-ish
+        // (weight 900), 3: fresh build-script run (independent, weight 1000),
+        // 4/5: fresh leaves
+        // (weights 10/20). Weights: w6=1, w1=301, w2=900, w3=1000, w4=10, w5=20.
+        // Dequeue order: 2 (dirty,900), 1 (dirty,301), 3 (fresh,1000),
+        // 5 (fresh,20), 4 (fresh,10). After 1 finishes, 6 (dirty,1) also
+        // outranks every fresh leftover.
+        q.queue(1, (), vec![], 300, true, 1);
+        q.queue(2, (), vec![], 900, true, 2);
+        q.queue(3, (), vec![], 1000, false, 3);
+        q.queue(4, (), vec![], 10, false, 4);
+        q.queue(5, (), vec![], 20, false, 5);
+        q.queue(6, (), vec![(1, ())], 1, true, 6);
+        q.queue_finished();
+
+        type Pending = Vec<(i32, (), (bool, usize, usize))>;
+        fn drain_into(q: &mut DependencyQueue<i32, (), ()>, pending: &mut Pending) {
+            while let Some((unit, job, priority)) = q.dequeue() {
+                let idx = pending.partition_point(|&(_, _, p)| p <= priority);
+                pending.insert(idx, (unit, job, priority));
+            }
+        }
+        fn spawn(pending: &mut Pending, tokens: usize, out: &mut Vec<i32>) {
+            for _ in 0..tokens {
+                if let Some((unit, _, _)) = pending.pop() {
+                    out.push(unit);
+                }
+            }
+        }
+
+        let mut pending: Pending = Vec::new();
+        let mut spawned: Vec<i32> = Vec::new();
+
+        // Batch 1 with only 2 tokens: highest priorities spawn first.
+        drain_into(&mut q, &mut pending);
+        spawn(&mut pending, 2, &mut spawned);
+        assert_eq!(spawned, vec![2, 1]);
+        // Leftovers: 3 (1000), 5 (20), 4 (10) — all fresh.
+        assert_eq!(
+            pending.iter().map(|(u, _, _)| *u).collect::<Vec<_>>(),
+            vec![4, 5, 3]
+        );
+
+        // 1 finishes → 6 (dirty, weight 1) becomes ready. It must outrank
+        // every fresh leftover despite its tiny weight.
+        q.finish(&1, &());
+        drain_into(&mut q, &mut pending);
+        spawn(&mut pending, 2, &mut spawned);
+        assert_eq!(spawned, vec![2, 1, 6, 3]);
+        assert_eq!(
+            pending.iter().map(|(u, _, _)| *u).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+
+        // Remaining fresh work spawns in decreasing weight order.
+        spawn(&mut pending, 10, &mut spawned);
+        assert_eq!(spawned, vec![2, 1, 6, 3, 5, 4]);
+        assert!(pending.is_empty());
     }
 }
