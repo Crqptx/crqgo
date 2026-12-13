@@ -64,7 +64,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufWriter, Write};
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use anyhow::{Context as _, Error};
 use cargo_platform::{Cfg, Platform};
@@ -258,6 +258,12 @@ fn compile<'gctx>(
             // shared-storage index before building the rustc work. The
             // restore work falls back to the rustc work if materializing
             // the cached outputs fails.
+            // Set by the early-cutoff gate at job-run time (`false` =
+            // replayed, no rustc ran; `true` = compiled) and read by the
+            // dedup post-finish closure to skip re-hashing on a replay.
+            // Unset means "no gate decision" (dirty/fresh jobs), in
+            // which case the closure always dedups.
+            let cas_will_index: Arc<OnceLock<bool>> = Arc::new(OnceLock::new());
             let cas_restore = if job.freshness().is_dirty() {
                 lookup_cas_restore(build_runner, unit)
             } else {
@@ -282,14 +288,17 @@ fn compile<'gctx>(
                 let replay_work = replay_and_link_fresh(build_runner, unit)?;
                 let link_dirty_work = link_targets(build_runner, unit, false)?;
                 let lock_key = lock.clone();
+                let cas_will_index_gate = cas_will_index.clone();
                 Work::new(move |state| {
                     let unchanged = cutoff_deps
                         .iter()
                         .all(|(dep_fp, recorded)| dep_fp.api_hash_value() == *recorded);
                     if unchanged {
+                        let _ = cas_will_index_gate.set(false);
                         state.unit_cutoff();
                         replay_work.call(state)
                     } else {
+                        let _ = cas_will_index_gate.set(true);
                         // Mirror the fine-grain dirty-job wrap: unlock the
                         // shared lock taken at enqueue time before taking
                         // it exclusively (upgrading a shared flock in place
@@ -311,10 +320,12 @@ fn compile<'gctx>(
                     }
                 })
             } else if let Some((key, entry)) = cas_restore {
+                let _ = cas_will_index.set(true);
                 let fallback = rustc(build_runner, unit, exec)?;
                 let work = cas_restore_work(build_runner, unit, key, entry, fallback)?;
                 work.then(replay_and_link_fresh(build_runner, unit)?)
             } else if job.freshness().is_dirty() {
+                let _ = cas_will_index.set(true);
                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
                     rustdoc(build_runner, unit)?
                 } else {
@@ -337,7 +348,41 @@ fn compile<'gctx>(
 
                 let dep_info_path = fingerprint::dep_info_loc(build_runner, unit);
                 let output_cache_path = build_runner.files().message_cache_path(unit);
-                let cas_key = build_runner.files().cas_key(unit);
+                // The CAS key is computed eagerly on this (enqueue)
+                // thread — the only thread that can touch the
+                // non-`Sync` `BuildRunner`'s caches — but only for units
+                // that will actually be deduped/indexed (`dirty` or
+                // early-cutoff gate), and only once (the
+                // `CompilationFiles` memo makes the restore lookup above
+                // free). Fresh units that merely re-link never pay for
+                // it. (A gate unit that ends up replaying still paid
+                // here; avoiding that would require touching
+                // `BuildRunner` from the post-finish closure, which is
+                // not `Send` — see the `cas_will_index` comment.)
+                let cas_key: Option<String> =
+                    if job.freshness().is_dirty() || job.has_early_cutoff() {
+                        build_runner.files().cas_key(build_runner, unit)
+                    } else {
+                        None
+                    };
+                // NOTE: no `&BuildRunner`/`&Unit` is captured by the
+                // post-finish closure below — both are non-`Send`
+                // (`BuildRunner` holds `RefCell` caches; `Unit` wraps
+                // an `Rc`), and the job queue requires `Send` work.
+                // Everything the closure needs (`cas_key`, paths,
+                // recorded hash, gate outcome) is snapshotted here on
+                // the enqueue thread.
+                // Snapshot of the previously recorded output-hash, read
+                // before it is deleted below; used to skip re-hashing on
+                // an early-cutoff replay (see `cas_will_index` below).
+                // `None` without a usable prior record.
+                let recorded_output_hash: Option<String> = if job.freshness().is_dirty() {
+                    None
+                } else {
+                    std::fs::read_to_string(&cached_hash_file).ok().filter(|h| {
+                        !h.trim().is_empty() && shared_storage.unit_output_complete(h.trim())
+                    })
+                };
 
                 let add_deduplicate_step = |job: &mut Job| {
                     let cached_hash_file = cached_hash_file.clone();
@@ -345,6 +390,8 @@ fn compile<'gctx>(
                     let dep_info_path = dep_info_path.clone();
                     let output_cache_path = output_cache_path.clone();
                     let cas_key = cas_key.clone();
+                    let recorded_output_hash = recorded_output_hash.clone();
+                    let cas_will_index = cas_will_index.clone();
                     // Run deduplication as post-finish work: `Finish(All)` is
                     // sent as soon as the main work (rustc + link_targets)
                     // completes, unblocking dependents immediately, while the
@@ -352,6 +399,33 @@ fn compile<'gctx>(
                     // The job queue drains post-finish work before saving the
                     // shared-storage build manifest.
                     job.after_finish(Work::new(move |state| {
+                        // Early-cutoff replay: rustc never ran and outputs
+                        // are unchanged, so skip the re-hash entirely —
+                        // but only when the recorded unit output is
+                        // *fully* present (top object readable and every
+                        // member object it references still in storage;
+                        // see `unit_output_complete`). A bare top-object
+                        // existence check would let a concurrent GC that
+                        // evicted a member object (or the top object
+                        // itself) slip a dangling pointer into the build
+                        // manifest. On any incompleteness fall through to
+                        // the full dedup below, which re-links/re-hashes
+                        // everything and registers a complete entry.
+                        if cas_will_index.get() == Some(&false)
+                            && let Some(hash) = &recorded_output_hash
+                            && shared_storage.unit_output_complete(hash)
+                        {
+                            // Restore the output-hash record deleted at
+                            // enqueue time (see below), so the next build
+                            // sees the same state as before this replay,
+                            // and record the existing output in the
+                            // manifest. `write_atomic` so a concurrent
+                            // reader (or a crash) never observes a
+                            // missing/partial file.
+                            let _ = paths::write_atomic(&cached_hash_file, hash.as_bytes());
+                            state.add_object_storage_output(hash.clone());
+                            return Ok(());
+                        }
                         if let Some(inserted) = deduplicate_unit(
                             &out_dir,
                             Some(&dep_info_path),
@@ -367,7 +441,9 @@ fn compile<'gctx>(
                                     dep_info: inserted.dep_info,
                                     output_cache: inserted.output_cache,
                                 };
-                                if let Err(err) = shared_storage.save_cas_index(key, &entry) {
+                                if let Err(err) =
+                                    shared_storage.save_cas_index(key.as_str(), &entry)
+                                {
                                     debug!(?err, "failed to save CAS index entry for {key}");
                                 }
                             }
@@ -389,7 +465,11 @@ fn compile<'gctx>(
                     // the gate may compile for real, replacing outputs the
                     // recorded output-hash describes. Treat them like
                     // dirty jobs for dedup/indexing so the new outputs are
-                    // indexed (the dedup step is harmless on replay).
+                    // indexed. The dedup step itself is conditional (see
+                    // the `cas_will_index` check inside the closure): on a
+                    // replay, no rustc ran and outputs are unchanged, so
+                    // it records the existing output-hash instead of
+                    // re-hashing everything.
                     _ = std::fs::remove_file(&cached_hash_file);
 
                     add_deduplicate_step(&mut job);
@@ -865,6 +945,13 @@ fn downgrade_lock_to_shared(lock: LockKey) -> Work {
 }
 
 fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    // Ephemeral builds delete the temp tree on exit, so hashing/relinking
+    // into shared storage cannot pay off; CAS restore into an ephemeral
+    // build still works (gated separately). No explicit persist-for-
+    // ephemeral CAS opt-in flag exists today (-Z toggle is on/off only).
+    if build_runner.bcx.ws.is_ephemeral_build_dir() {
+        return false;
+    }
     build_runner
         .bcx
         .gctx
@@ -952,7 +1039,9 @@ fn should_restore_from_cas(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> b
     rustc.wrapper.is_none()
         && rustc.workspace_wrapper.is_none()
         && build_runner.files().shared_storage().is_some()
-        && !build_runner.files().cas_build_script_affected(unit)
+        && !build_runner
+            .files()
+            .cas_build_script_affected(build_runner, unit)
         && !unit.is_local()
         && !unit.is_std
         && matches!(
@@ -974,7 +1063,7 @@ fn lookup_cas_restore(
         return None;
     }
     let storage = build_runner.files().shared_storage()?;
-    let key = build_runner.files().cas_key(unit)?;
+    let key = build_runner.files().cas_key(build_runner, unit)?;
     let entry = storage.lookup_cas(&key)?;
     if !storage.cas_entry_complete(&entry) {
         debug!(?key, "CAS entry incomplete, falling back to rustc");

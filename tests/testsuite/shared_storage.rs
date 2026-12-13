@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use cargo_test_support::compare::assert_e2e;
 use cargo_test_support::paths::ReadOnly;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{paths, prelude::*, project, str, t};
+use cargo_test_support::{Project, paths, prelude::*, project, str, t};
 use snapbox::Redactions;
 
 use crate::prelude::*;
@@ -604,6 +604,303 @@ fn should_not_deduplicate_build_script_outputs() {
         let hash = blake3::hash(&contents).to_hex();
         assert_linked(&artifact, object(hash.as_str()));
     }
+}
+
+/// Ages every build-index usage entry to epoch 0 and every CAS index
+/// entry's mtime 30 days into the past, so a subsequent
+/// `clean gc --max-shared-storage-age=1day` evicts anything not protected
+/// by a live (fresh) manifest/index.
+fn age_all_usage() {
+    let index = shared_storage().join("build-index");
+    if index.exists() {
+        for entry in index.ls_r() {
+            if entry.is_file() {
+                t!(fs::write(&entry, "0"));
+            }
+        }
+    }
+    let cas_index = shared_storage().join("index");
+    if cas_index.exists() {
+        for entry in cas_index.ls_r() {
+            if entry.is_file() {
+                entry.move_in_time(|_, _| (-30 * 24 * 3600, 0));
+            }
+        }
+    }
+}
+
+fn shared_storage_gc(p: &Project) {
+    p.cargo("clean gc --max-shared-storage-age=1day")
+        .args(&["-Zgc", "-Zshared-object-storage"])
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .run();
+}
+
+/// Layout for the replay-skip tests: `foo` (local lib) -> `lib_a`
+/// (registry, non-local, deduped, cutoff-eligible) -> `lib_b` (patched
+/// to a path crate inside the project so the test can make a
+/// private-only edit to it). A private edit rebuilds `lib_b` with an
+/// unchanged public API, so `lib_a`'s fingerprint is stale-dep-only
+/// with a matching API hash and its gate replays — while `lib_a`,
+/// being a registry package, goes through the dedup step whose
+/// replay-skip is under test. (An all-path chain never reaches dedup:
+/// local units are excluded by `should_dedup_out_dir`; an all-registry
+/// chain cannot be privately edited, and a version bump changes the
+/// dep's package identity, which `cutoff_local_eligible` rejects.)
+fn cutoff_project() -> Project {
+    Package::new("lib_a", "0.1.0")
+        .file(
+            "src/lib.rs",
+            "pub fn a_fn() -> u64 { lib_b::public_fn() as u64 }",
+        )
+        .dep("lib_b", "0.1.0")
+        .publish();
+
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2015"
+
+            [dependencies]
+            lib_a = "0.1.0"
+
+            [patch.crates-io]
+            lib_b = { path = "lib_b" }
+            "#,
+        )
+        .file("src/lib.rs", "pub fn use_it() -> u64 { lib_a::a_fn() }")
+        .file(
+            "lib_b/Cargo.toml",
+            r#"
+            [package]
+            name = "lib_b"
+            version = "0.1.0"
+            edition = "2015"
+            "#,
+        )
+        .file(
+            "lib_b/src/lib.rs",
+            "pub fn public_fn() -> u32 {\n    private_helper()\n}\n\nfn private_helper() -> u32 {\n    1\n}\n",
+        )
+        .build()
+}
+
+fn shared_storage_build_verbose(p: &Project) -> String {
+    let mut cmd = p.cargo("build -v");
+    cmd.env("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK", "1")
+        .arg("-Zshared-object-storage")
+        .masquerade_as_nightly_cargo(&["shared-object-storage"]);
+    let out = cmd.run();
+    assert_eq!(out.code, Some(0));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Reads the recorded unit-output hash for `crate` from its fingerprint
+/// `output-hash` file. Returns `None` until the first deduped build.
+fn recorded_hash_for(p: &Project, krate: &str) -> Option<String> {
+    let files: Vec<_> = p
+        .glob(&format!(
+            "target/debug/build/{krate}/*/fingerprint/output-hash"
+        ))
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "expected exactly one {krate} output-hash file, got {files:?}"
+    );
+    let contents = fs::read_to_string(&files[0]).unwrap();
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// First-build helper for the replay tests: builds the path chain, then
+/// builds again after patching to the registry so `lib_a` is deduped as
+/// a non-local unit. Returns the recorded `lib_a` unit-output hash.
+fn deduped_lib_a_hash(p: &Project) -> String {
+    let stderr = shared_storage_build_verbose(p);
+    let recorded = recorded_hash_for(p, "lib_a");
+    assert!(
+        recorded.is_some(),
+        "lib_a must be deduped as a registry unit after the patch build:\n{stderr}\n\
+         fingerprint layout: {:?}",
+        p.glob("target/debug/build/lib_a/*/fingerprint/*")
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    );
+    recorded.unwrap()
+}
+
+/// Early-cutoff replay-skip: `lib_a` is a gate unit whose dep is stale
+/// but API-unchanged, so it replays (no rustc run). The dedup
+/// post-finish step must skip re-hashing, restore its `output-hash`
+/// file, and register the previously recorded unit output in the build
+/// manifest so GC keeps its objects alive.
+#[cargo_test]
+fn early_cutoff_replay_registers_recorded_hash_in_manifest() {
+    let p = cutoff_project();
+    let recorded = deduped_lib_a_hash(&p);
+    let members = assert_unit_output_complete(&recorded);
+    assert!(
+        !members.is_empty(),
+        "lib_a unit output must have member objects"
+    );
+
+    // Only a fresh manifest from the replay build protects lib_a's
+    // objects during GC (all older usage entries aged out below).
+    age_all_usage();
+
+    // Private-only edit to lib_b: lib_b recompiles, lib_a's gate replays.
+    p.change_file(
+        "lib_b/src/lib.rs",
+        "pub fn public_fn() -> u32 {\n    private_helper()\n}\n\nfn private_helper() -> u32 {\n    2\n}\n",
+    );
+
+    let stderr = shared_storage_build_verbose(&p);
+    assert!(
+        !stderr.contains("--crate-name lib_a"),
+        "lib_a must replay via early cutoff, not recompile:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("--crate-name lib_b"),
+        "lib_b must have recompiled:\n{stderr}"
+    );
+
+    // The output-hash file was restored and names the same complete
+    // unit output (a fresh full dedup of identical outputs would also
+    // produce the same hash, so the GC assertion below is what pins
+    // manifest registration; existence of the file pins the restore).
+    let after =
+        recorded_hash_for(&p, "lib_a").expect("lib_a output-hash must be restored after replay");
+    assert_eq!(after, recorded, "replay must keep the recorded unit output");
+    let manifests = all_manifest_unit_outputs();
+    assert!(
+        manifests.iter().any(|m| m.contains(&recorded)),
+        "expected a manifest referencing {recorded}, got {manifests:?}"
+    );
+
+    shared_storage_gc(&p);
+    for hash in &members {
+        assert!(
+            object(hash).is_file(),
+            "member object {hash} must survive GC (manifest-protected)"
+        );
+    }
+    assert!(object(&recorded).is_file(), "top object must survive GC");
+}
+
+/// Replay-skip fallthrough: when a member object of the recorded unit
+/// output was evicted before the replay, the completeness check must
+/// fail and the full dedup path must run — re-linking the missing
+/// objects and registering a complete entry — so the build still
+/// succeeds with correct outputs and a valid manifest (no dangling
+/// pointer). The top object still exists, so only the member-level
+/// completeness check can catch this.
+#[cargo_test]
+fn early_cutoff_replay_falls_through_when_member_evicted() {
+    let p = cutoff_project();
+    let recorded = deduped_lib_a_hash(&p);
+    let members = assert_unit_output_complete(&recorded);
+    assert!(!members.is_empty(), "lib_a must have member objects");
+
+    let victim = members[0].clone();
+    fs::remove_file(object(&victim)).unwrap();
+    assert!(
+        object(&recorded).exists(),
+        "top object still exists — only the completeness check can catch this"
+    );
+
+    p.change_file(
+        "lib_b/src/lib.rs",
+        "pub fn public_fn() -> u32 {\n    private_helper()\n}\n\nfn private_helper() -> u32 {\n    2\n}\n",
+    );
+    let stderr = shared_storage_build_verbose(&p);
+    assert!(
+        !stderr.contains("--crate-name lib_a"),
+        "lib_a gate must still replay (fallthrough is dedup, not recompile):\n{stderr}"
+    );
+
+    // Full dedup re-hashed the (replayed) outputs. The replayed files
+    // carry lib_b's new metadata hash, so the fallthrough entry is a
+    // new hash whose members are re-linked from the current out-dir —
+    // the evicted member's *old* content hash need not reappear. What
+    // must hold: the current output-hash names a complete entry
+    // (every member present), that entry is manifest-referenced, and
+    // the build did not register the incomplete recorded entry (which
+    // a bare-existence skip would have done, leaving a dangling
+    // pointer — the recorded entry's victim member is still missing).
+    assert!(
+        !object(&victim).exists(),
+        "victim member stays evicted (old entry superseded, not repaired in place)"
+    );
+    let after = recorded_hash_for(&p, "lib_a").expect("lib_a output-hash must exist");
+    let _ = assert_unit_output_complete(&after);
+    let manifests = all_manifest_unit_outputs();
+    assert!(
+        manifests.iter().any(|m| m.contains(&after)),
+        "expected a manifest referencing {after}, got {manifests:?}"
+    );
+}
+
+/// Asserts every object referenced by `unit_output` exists, and returns
+/// the member hashes.
+fn assert_unit_output_complete(unit_output: &str) -> Vec<String> {
+    let top = object(unit_output);
+    assert!(
+        top.is_file(),
+        "missing unit-output object: {}",
+        top.display()
+    );
+    let unit: serde_json::Value = serde_json::from_slice(&fs::read(&top).unwrap()).unwrap();
+    let members: Vec<String> = unit["objects"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|h| h.as_str().unwrap().to_string())
+        .collect();
+    for hash in &members {
+        assert!(
+            object(hash).is_file(),
+            "missing member object {hash} for unit output {unit_output}"
+        );
+    }
+    members
+}
+
+/// Reads the manifests (build-index entries) as sets of unit-output
+/// hashes. The newest manifest written by a build is the one whose
+/// usage timestamp is largest; tests compare the full set of manifests
+/// written so far instead of guessing which is newest.
+fn all_manifest_unit_outputs() -> Vec<std::collections::BTreeSet<String>> {
+    let mut out = Vec::new();
+    let index = shared_storage().join("build-index");
+    if !index.exists() {
+        return out;
+    }
+    for entry in index.ls_r() {
+        if !entry.is_file() {
+            continue;
+        }
+        let hash = partitioned_hash(&entry);
+        let contents = fs::read_to_string(object(&hash)).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&contents).unwrap();
+        let hashes: std::collections::BTreeSet<String> = manifest["unit_outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h.as_str().unwrap().to_string())
+            .collect();
+        out.push(hashes);
+    }
+    out
 }
 
 fn shared_storage() -> PathBuf {

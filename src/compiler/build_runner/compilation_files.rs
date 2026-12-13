@@ -1,12 +1,12 @@
 //! See [`CompilationFiles`].
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::collections::HashMap;
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use tracing::{debug, warn};
@@ -16,6 +16,7 @@ use crate::compiler::shared_storage::SharedStorage;
 use crate::compiler::trim_paths;
 use crate::compiler::{CompileMode, CompileTarget, FileType, Unit};
 use crate::util::{self, CargoResult, OnceExt, StableHasher};
+use crate::workspace::PackageId;
 use crate::workspace::Target;
 use crate::workspace::TargetKind;
 use crate::workspace::Workspace;
@@ -140,13 +141,17 @@ pub struct CompilationFiles<'a, 'gctx> {
     ws: &'a Workspace<'gctx>,
     /// Metadata hash to use for each unit.
     metas: HashMap<Unit, Metadata>,
-    /// Deterministic CAS input key for each unit, computed only when
-    /// shared object storage is initialized.
-    cas_keys: HashMap<Unit, String>,
-    /// Units that must not be CAS-restored because they or a transitive
-    /// dependency run a build script (whose outputs are not captured by
-    /// the CAS input key).
-    cas_build_script_affected: HashSet<Unit>,
+    /// Lazily computed deterministic CAS input keys, memoized per build.
+    /// A key (and the fused build-script-affected flag stored with it) is
+    /// computed only when this unit is actually looked up for restore/save
+    /// (see `cas_key`/`cas_build_script_affected`); fresh/local/ineligible
+    /// units never pay key computation at planning time.
+    cas_keys: RefCell<HashMap<Unit, CasKeyEntry>>,
+    /// Per-`PackageId` memo of `pkg_fingerprint` for this build. Package
+    /// sources are immutable for the duration of a build, so repeated
+    /// path-package units must not re-walk the source tree. The cached
+    /// value is identical to recomputing it.
+    pkg_fingerprints: RefCell<HashMap<PackageId, CargoResult<String>>>,
     /// For each Unit, a list all files produced.
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
     /// The shared object storage
@@ -217,20 +222,9 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     }
                 }
             });
-        let cas_keys = if shared_storage.is_some() {
-            let mut cas_keys = HashMap::default();
-            for unit in &build_runner.bcx.roots {
-                cas_key_of(unit, build_runner, &mut cas_keys)?;
-            }
-            cas_keys
-        } else {
-            HashMap::default()
-        };
-        let cas_build_script_affected = if shared_storage.is_some() {
-            compute_build_script_affected(build_runner)
-        } else {
-            HashSet::default()
-        };
+        // CAS keys and the build-script-affected flags are computed lazily
+        // on first lookup (see `cas_key`/`cas_build_script_affected`), so
+        // planning pays nothing for fresh/local/ineligible units.
         Ok(CompilationFiles {
             host,
             target,
@@ -238,8 +232,8 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             roots: build_runner.bcx.roots.clone(),
             ws: build_runner.bcx.ws,
             metas,
-            cas_keys,
-            cas_build_script_affected,
+            cas_keys: RefCell::new(HashMap::default()),
+            pkg_fingerprints: RefCell::new(HashMap::default()),
             outputs,
             shared_storage,
         })
@@ -262,19 +256,45 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         self.metas[unit]
     }
 
-    /// Gets the deterministic CAS input key for the given unit, if shared
-    /// object storage is initialized.
+    /// Gets the deterministic CAS input key for the given unit, computing
+    /// it (and its dependencies' keys) on first lookup when shared object
+    /// storage is initialized. Returns `None` without shared storage.
     ///
     /// See [`compute_cas_key`].
-    pub fn cas_key(&self, unit: &Unit) -> Option<String> {
-        self.cas_keys.get(unit).cloned()
+    pub fn cas_key(&self, build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<String> {
+        if self.shared_storage.is_none() {
+            return None;
+        }
+        let mut lease = self.cas_keys.borrow_mut();
+        match cas_entry_of(unit, build_runner, &mut lease, &self.pkg_fingerprints) {
+            Ok(entry) => Some(entry.key.clone()),
+            Err(err) => {
+                warn!(?err, "failed to compute CAS key");
+                None
+            }
+        }
     }
 
     /// Whether this unit (or a transitive dependency) runs a build
     /// script, making its outputs depend on build script execution
-    /// environment beyond what the CAS input key captures.
-    pub fn cas_build_script_affected(&self, unit: &Unit) -> bool {
-        self.cas_build_script_affected.contains(unit)
+    /// environment beyond what the CAS input key captures. Returns
+    /// `false` without shared storage (no key is ever computed then).
+    pub fn cas_build_script_affected(
+        &self,
+        build_runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+    ) -> bool {
+        if self.shared_storage.is_none() {
+            return false;
+        }
+        let mut lease = self.cas_keys.borrow_mut();
+        match cas_entry_of(unit, build_runner, &mut lease, &self.pkg_fingerprints) {
+            Ok(entry) => entry.build_script_affected,
+            Err(err) => {
+                warn!(?err, "failed to compute CAS key");
+                false
+            }
+        }
     }
 
     /// Gets the short hash based only on the `PackageId`.
@@ -962,58 +982,55 @@ fn compute_metadata(
 /// into [`compute_cas_key`] change incompatibly.
 const CAS_KEY_VERSION: u64 = 2;
 
-/// Computes the set of units that are themselves a build script run (or
-/// compile) or transitively depend on one. Such units' outputs can depend
-/// on build script execution (environment probes, generated code) that
-/// the CAS input key does not capture, so they must never be restored.
-fn compute_build_script_affected(build_runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
-    fn affected(
-        unit: &Unit,
-        build_runner: &BuildRunner<'_, '_>,
-        memo: &mut HashMap<Unit, bool>,
-        visiting: &mut HashSet<Unit>,
-    ) -> bool {
-        if let Some(v) = memo.get(unit) {
-            return *v;
-        }
-        if !visiting.insert(unit.clone()) {
-            return false;
-        }
-        let mut result = unit.mode.is_run_custom_build() || unit.target.is_custom_build();
-        if !result {
-            for dep in build_runner.unit_deps(unit) {
-                if affected(&dep.unit, build_runner, memo, visiting) {
-                    result = true;
-                    break;
-                }
-            }
-        }
-        visiting.remove(unit);
-        memo.insert(unit.clone(), result);
-        result
-    }
-
-    let mut memo = HashMap::default();
-    let mut visiting = HashSet::default();
-    let mut out = HashSet::default();
-    for unit in build_runner.bcx.unit_graph.keys() {
-        if affected(unit, build_runner, &mut memo, &mut visiting) {
-            out.insert(unit.clone());
-        }
-    }
-    out
+/// Memoized CAS entry: the deterministic input key plus whether this unit
+/// (or a transitive dependency) runs a build script. The affected flag is
+/// folded into the same recursion that computes keys, so a single graph
+/// traversal yields both (previously two separate DFS passes).
+#[derive(Clone)]
+struct CasKeyEntry {
+    key: String,
+    build_script_affected: bool,
 }
 
-/// Gets the CAS input key for the given [`Unit`], computing it recursively
-/// for dependencies when needed. Mirrors [`metadata_of`].
-fn cas_key_of<'a>(
+/// Returns the package source fingerprint for `pkg`, memoized per
+/// `PackageId` for this build. Sources are immutable during a build, so
+/// the cached value is identical to recomputing it (which walks and stats
+/// the whole path-package tree). Only successes are cached
+/// (`anyhow::Error` is not `Clone`); failures are re-derived
+/// deterministically on each lookup — the success path, which walks the
+/// tree, is the one worth memoizing.
+fn pkg_fingerprint_cached(
+    bcx: &BuildContext<'_, '_>,
+    pkg: &crate::workspace::Package,
+    cache: &RefCell<HashMap<PackageId, CargoResult<String>>>,
+) -> CargoResult<String> {
+    let package_id = pkg.package_id();
+    match cache.borrow().get(&package_id) {
+        Some(Ok(fp)) => return Ok(fp.clone()),
+        // anyhow errors are not Clone; re-derive the (deterministic)
+        // error rather than caching it. The success path — the one that
+        // walks the tree — is the one worth memoizing.
+        Some(Err(_)) => {}
+        None => {}
+    }
+    let result = crate::compiler::fingerprint::pkg_fingerprint(bcx, pkg);
+    if let Ok(fp) = &result {
+        cache.borrow_mut().insert(package_id, Ok(fp.clone()));
+    }
+    result
+}
+
+/// Gets the CAS entry for the given [`Unit`], computing it recursively for
+/// dependencies when needed. Mirrors [`metadata_of`].
+fn cas_entry_of<'a>(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
-    cas_keys: &'a mut HashMap<Unit, String>,
-) -> CargoResult<&'a String> {
+    cas_keys: &'a mut HashMap<Unit, CasKeyEntry>,
+    pkg_fingerprints: &RefCell<HashMap<PackageId, CargoResult<String>>>,
+) -> CargoResult<&'a CasKeyEntry> {
     if !cas_keys.contains_key(unit) {
-        let key = compute_cas_key(unit, build_runner, cas_keys)?;
-        cas_keys.insert(unit.clone(), key);
+        let entry = compute_cas_key(unit, build_runner, cas_keys, pkg_fingerprints)?;
+        cas_keys.insert(unit.clone(), entry);
     }
     Ok(&cas_keys[unit])
 }
@@ -1039,21 +1056,27 @@ fn cas_key_of<'a>(
 fn compute_cas_key(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
-    cas_keys: &mut HashMap<Unit, String>,
-) -> CargoResult<String> {
+    cas_keys: &mut HashMap<Unit, CasKeyEntry>,
+    pkg_fingerprints: &RefCell<HashMap<PackageId, CargoResult<String>>>,
+) -> CargoResult<CasKeyEntry> {
     let bcx = &build_runner.bcx;
 
-    let mut dep_entries: Vec<(String, bool, String)> = build_runner
-        .unit_deps(unit)
-        .iter()
-        .map(|dep| -> CargoResult<(String, bool, String)> {
-            Ok((
-                cas_key_of(&dep.unit, build_runner, cas_keys)?.clone(),
-                dep.public,
-                dep.extern_crate_name.to_string(),
-            ))
-        })
-        .collect::<CargoResult<Vec<_>>>()?;
+    // Fused with the build-script-affected computation: a unit is affected
+    // iff it is itself a build script run/compile or any dependency is.
+    // (Previously a separate DFS over the whole unit graph; the affected
+    // set is exactly the same, just derived from this recursion now.)
+    let mut build_script_affected =
+        unit.mode.is_run_custom_build() || unit.target.is_custom_build();
+    let mut dep_entries: Vec<(String, bool, String)> = Vec::new();
+    for dep in build_runner.unit_deps(unit) {
+        let dep_entry = cas_entry_of(&dep.unit, build_runner, cas_keys, pkg_fingerprints)?;
+        build_script_affected |= dep_entry.build_script_affected;
+        dep_entries.push((
+            dep_entry.key.clone(),
+            dep.public,
+            dep.extern_crate_name.to_string(),
+        ));
+    }
     dep_entries.sort();
 
     let mut hasher = shared_unit_hasher(unit, build_runner);
@@ -1084,7 +1107,7 @@ fn compute_cas_key(
     // for path packages). Without this, editing a patched/path dependency
     // would leave dependents' keys unchanged and yield stale restores.
     if unit.pkg.package_id().source_id().is_path() {
-        let fp = crate::compiler::fingerprint::pkg_fingerprint(bcx, &unit.pkg)?;
+        let fp = pkg_fingerprint_cached(bcx, &unit.pkg, pkg_fingerprints)?;
         fp.hash(&mut hasher);
     }
 
@@ -1118,7 +1141,10 @@ fn compute_cas_key(
 
     let mut blake = blake3::Hasher::new();
     blake.update(&Hasher::finish(&hasher).to_le_bytes());
-    Ok(blake.finalize().to_hex().to_string())
+    Ok(CasKeyEntry {
+        key: blake.finalize().to_hex().to_string(),
+        build_script_affected,
+    })
 }
 
 /// HACK: Detect the *potential* presence of `--remap-path-prefix`

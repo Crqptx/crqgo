@@ -278,6 +278,24 @@ impl SharedStorage {
         return self.layout.object(hash).exists();
     }
 
+    /// Whether the recorded unit output `hash` is fully present in object
+    /// storage: the top-level [`UnitOutputEntry`] object must exist and be
+    /// readable, and every member object it references must exist.
+    /// Unlike [`Self::cas_entry_complete`] this does not require a dep-info
+    /// object — the build manifest only protects the unit-output entry and
+    /// its members, and a recorded output without dep-info is still a
+    /// complete manifest entry (it just cannot be CAS-restored). Used to
+    /// decide whether an early-cutoff replay may skip re-dedup: registering
+    /// `hash` in the manifest is only safe when nothing it references is
+    /// missing (a bare top-object existence check would let a dangling
+    /// manifest pointer through if a member was evicted by GC).
+    pub fn unit_output_complete(&self, hash: &str) -> bool {
+        match self.read_unit_output(hash) {
+            Some(entry) => entry.objects.values().all(|h| self.unit_output_exists(h)),
+            None => false,
+        }
+    }
+
     /// Inserts or deduplicates a file already in object storage.
     ///
     /// This function will prefer reflink if available on the current filesystem but fallback to
